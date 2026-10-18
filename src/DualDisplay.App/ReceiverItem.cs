@@ -7,7 +7,7 @@ namespace DualDisplay.App;
 
 public enum ReceiverState { Ready, Connecting, Mirroring, Failed }
 
-/// <summary>One screen in the sidebar: a DLNA TV found on the network, or a browser that opened the viewer page.</summary>
+/// <summary>One screen in the sidebar: a DLNA TV or Chromecast found on the network, or a browser that opened the viewer page.</summary>
 public sealed class ReceiverItem : ObservableObject
 {
     private static readonly Brush ReadyBrush = Freeze(Color.FromRgb(0x9A, 0xA3, 0xB2));
@@ -70,7 +70,12 @@ public sealed class ReceiverItem : ObservableObject
         ReceiverState.Connecting => "Connecting…",
         ReceiverState.Mirroring => "Mirroring",
         ReceiverState.Failed => _error ?? "Couldn't connect",
-        _ => Receiver.Protocol == ReceiverProtocol.Browser ? $"Ready · browser at {Receiver.Address}" : $"Ready · TV at {Receiver.Address}",
+        _ => Receiver.Protocol switch
+        {
+            ReceiverProtocol.Browser => $"Ready · browser at {Receiver.Address}",
+            ReceiverProtocol.GoogleCast => $"Ready · Chromecast at {Receiver.Address}",
+            _ => $"Ready · TV at {Receiver.Address}",
+        },
     };
 
     public Brush StatusBrush => _state switch
