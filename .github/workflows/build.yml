@@ -14,3 +14,53 @@ jobs:
           dotnet-version: 8.0.x
       - run: dotnet build DualDisplay.sln -c Release
       - run: dotnet test DualDisplay.sln -c Release --no-build
+
+  installer:
+    needs: windows
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      APP_VERSION: 0.2.0
+      # LGPL build of ffmpeg: includes the NVIDIA, Intel, AMD and Media Foundation H.264 encoders the app uses.
+      FFMPEG_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-lgpl-7.1.zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Publish the app (self-contained, no .NET install needed)
+        run: dotnet publish src/DualDisplay.App/DualDisplay.App.csproj -c Release -r win-x64 --self-contained true -p:PublishReadyToRun=true -o artifacts/publish
+
+      - name: Bundle ffmpeg
+        shell: pwsh
+        run: |
+          Invoke-WebRequest $env:FFMPEG_URL -OutFile ffmpeg.zip
+          (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg
+          $root = Get-ChildItem ffmpeg -Directory | Select-Object -First 1
+          Copy-Item "$($root.FullName)\bin\ffmpeg.exe" artifacts/publish/
+          Copy-Item "$($root.FullName)\LICENSE.txt" artifacts/publish/ffmpeg-LICENSE.txt
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:APP_VERSION" installer\DualDisplay.iss
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DualDisplay-Setup
+          path: artifacts/DualDisplay-Setup.exe
+
+      - name: Publish as the "preview" release
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete preview --yes --cleanup-tag 2>$null
+          gh release create preview artifacts/DualDisplay-Setup.exe --prerelease --target $env:GITHUB_SHA `
+            --title "Dual Display $env:APP_VERSION preview" `
+            --notes "Latest build from branch ${{ github.ref_name }} ($env:GITHUB_SHA). Download DualDisplay-Setup.exe and double-click it."
