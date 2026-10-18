@@ -59,7 +59,7 @@ jobs:
           path: artifacts/DualDisplay-Setup.exe
 
       - name: Publish as the "preview" release
-        if: github.event_name == 'push'
+        if: github.ref == 'refs/heads/main'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
