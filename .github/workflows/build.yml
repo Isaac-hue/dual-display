@@ -22,8 +22,6 @@ jobs:
       contents: write
     env:
       APP_VERSION: 0.2.0
-      # LGPL build of ffmpeg: includes the NVIDIA, Intel, AMD and Media Foundation H.264 encoders the app uses.
-      FFMPEG_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-lgpl-7.1.zip
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -36,7 +34,13 @@ jobs:
       - name: Bundle ffmpeg
         shell: pwsh
         run: |
-          Invoke-WebRequest $env:FFMPEG_URL -OutFile ffmpeg.zip
+          # LGPL build of ffmpeg: includes the NVIDIA, Intel, AMD and Media Foundation H.264 encoders the app uses.
+          # BtbN's "latest" release swaps in each new ffmpeg version, so look the file name up rather than pinning it.
+          $assets = (Invoke-RestMethod https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest -Headers @{ Authorization = "Bearer ${{ github.token }}" }).assets
+          $asset = $assets | Where-Object name -Match '^ffmpeg-n[\d.]+-latest-win64-lgpl-[\d.]+\.zip$' | Sort-Object name -Descending | Select-Object -First 1
+          if (-not $asset) { $asset = $assets | Where-Object name -EQ 'ffmpeg-master-latest-win64-lgpl.zip' }
+          Write-Host "Bundling $($asset.name)"
+          Invoke-WebRequest $asset.browser_download_url -OutFile ffmpeg.zip
           (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg
           $root = Get-ChildItem ffmpeg -Directory | Select-Object -First 1
