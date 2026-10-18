@@ -56,7 +56,9 @@ public sealed class FfmpegAacEncoder : IAudioEncoder
     [
         "-hide_banner", "-loglevel", "error",
         "-f", "s16le", "-ar", $"{sampleRate}", "-ac", $"{channels}", "-i", "pipe:0",
-        "-c:a", "aac", "-b:a", $"{bitrateKbps}k",
+        // AAC-LC, downmixed to stereo: a 5.1 default device still yields a track TVs and Chromecasts play.
+        // Sample rate is left unchanged so the per-frame timestamps (derived from the input rate) stay correct.
+        "-c:a", "aac", "-b:a", $"{bitrateKbps}k", "-ac", "2",
         // Flush every packet so audio doesn't lag the video while ffmpeg fills an output buffer.
         "-flush_packets", "1", "-f", "adts", "pipe:1",
     ];

@@ -10,12 +10,16 @@ namespace DualDisplay.Capture;
 /// Captures the PC's system audio (everything playing out of the default speakers) with WASAPI loopback and
 /// emits it as 16-bit PCM at a steady, wall-clock pace. WASAPI delivers nothing while the PC is silent, which
 /// would let audio drift behind the video; a pacing thread fills those gaps with silence so the audio timeline
-/// always matches real time and stays aligned with the screen.
+/// always matches real time and stays aligned with the screen. Whatever sample format the device uses
+/// (32-bit float is typical, but PCM 16/24/32 happen too) is converted to 16-bit PCM for the encoder.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class SystemAudioCapture : IAudioCapture
 {
     private static readonly TimeSpan EmitInterval = TimeSpan.FromMilliseconds(20);
+
+    /// <summary>KSDATAFORMAT_SUBTYPE_IEEE_FLOAT — identifies a float mix format inside a WAVE_FORMAT_EXTENSIBLE.</summary>
+    private static readonly Guid SubtypeIeeeFloat = new("00000003-0000-0010-8000-00aa00389b71");
 
     /// <summary>Most we'll hold if the pacing thread stalls, so a backlog can't grow without bound.</summary>
     private const double MaxBufferSeconds = 1.0;
@@ -24,6 +28,7 @@ public sealed class SystemAudioCapture : IAudioCapture
     private readonly List<byte> _buffer = [];
     private WasapiLoopbackCapture? _capture;
     private WaveFormat? _format;
+    private bool _sourceIsFloat;
     private Thread? _pump;
     private volatile bool _running;
     private int _sampleRate = 48000;
@@ -31,26 +36,69 @@ public sealed class SystemAudioCapture : IAudioCapture
 
     public event Action<AudioFrame>? FrameArrived;
 
+    /// <summary>Raised when the PC's sound can't be captured, so the app can tell the user instead of sending silence.</summary>
+    public event Action<string>? Failed;
+
+    /// <summary>A short description of what's being captured, e.g. "48 kHz stereo", once started.</summary>
+    public string? FormatDescription { get; private set; }
+
     public void Start()
     {
         if (_running) return;
 
-        _capture = new WasapiLoopbackCapture();
+        try
+        {
+            _capture = new WasapiLoopbackCapture();
+        }
+        catch (Exception ex)
+        {
+            Failed?.Invoke($"No audio playback device was available ({ex.Message}).");
+            return;
+        }
+
         _format = _capture.WaveFormat;
         _sampleRate = _format.SampleRate;
         _channels = _format.Channels;
+        _sourceIsFloat = IsFloat(_format);
+
+        if (!CanConvert(_format))
+        {
+            Failed?.Invoke($"This PC's audio is in a format Dual Display can't read yet ({_format.Encoding}, {_format.BitsPerSample}-bit).");
+            _capture.Dispose();
+            _capture = null;
+            return;
+        }
+
+        FormatDescription = $"{_sampleRate / 1000.0:0.#} kHz {(_channels == 1 ? "mono" : _channels == 2 ? "stereo" : $"{_channels}ch")}";
+
         _capture.DataAvailable += OnData;
-        _capture.StartRecording();
+        _capture.RecordingStopped += OnRecordingStopped;
+        try
+        {
+            _capture.StartRecording();
+        }
+        catch (Exception ex)
+        {
+            Failed?.Invoke($"Couldn't start capturing this PC's sound ({ex.Message}).");
+            _capture.Dispose();
+            _capture = null;
+            return;
+        }
 
         _running = true;
         _pump = new Thread(PumpLoop) { IsBackground = true, Name = "SystemAudioPump" };
         _pump.Start();
     }
 
+    private void OnRecordingStopped(object? sender, StoppedEventArgs e)
+    {
+        if (e.Exception is { } ex && _running) Failed?.Invoke($"Audio capture stopped: {ex.Message}");
+    }
+
     private void OnData(object? sender, WaveInEventArgs e)
     {
         if (e.BytesRecorded == 0) return;
-        var pcm = ConvertToPcm16(e.Buffer, e.BytesRecorded, _format!);
+        var pcm = ConvertToPcm16(e.Buffer, e.BytesRecorded, _format!, _sourceIsFloat);
         if (pcm.Length == 0) return;
 
         lock (_lock)
@@ -94,56 +142,48 @@ public sealed class SystemAudioCapture : IAudioCapture
         }
     }
 
-    /// <summary>Converts a WASAPI buffer (usually 32-bit float, sometimes PCM) to interleaved little-endian 16-bit PCM.</summary>
-    private static byte[] ConvertToPcm16(byte[] buffer, int count, WaveFormat format)
+    private static bool IsFloat(WaveFormat format) =>
+        format.Encoding == WaveFormatEncoding.IeeeFloat
+        || (format is WaveFormatExtensible ext && ext.SubFormat == SubtypeIeeeFloat);
+
+    private static bool CanConvert(WaveFormat format)
     {
         var bits = format.BitsPerSample;
-        var isFloat = format.Encoding == WaveFormatEncoding.IeeeFloat
-            || (format.Encoding == WaveFormatEncoding.Extensible && bits == 32);
+        return IsFloat(format) ? bits is 32 or 64 : bits is 16 or 24 or 32;
+    }
 
-        if (isFloat && bits == 32)
+    /// <summary>Converts a WASAPI buffer (float or PCM, whatever the device uses) to interleaved little-endian 16-bit PCM.</summary>
+    private static byte[] ConvertToPcm16(byte[] buffer, int count, WaveFormat format, bool isFloat)
+    {
+        var bits = format.BitsPerSample;
+        var bytesPerSample = bits / 8;
+        if (bytesPerSample == 0) return [];
+        var samples = count / bytesPerSample;
+        var output = new byte[samples * 2];
+
+        for (var i = 0; i < samples; i++)
         {
-            var samples = count / 4;
-            var output = new byte[samples * 2];
-            for (var i = 0; i < samples; i++)
+            var offset = i * bytesPerSample;
+            short value;
+            if (isFloat)
             {
-                var value = (short)Math.Clamp((int)MathF.Round(BitConverter.ToSingle(buffer, i * 4) * 32767f), short.MinValue, short.MaxValue);
-                output[i * 2] = (byte)value;
-                output[i * 2 + 1] = (byte)(value >> 8);
+                var f = bits == 64 ? (float)BitConverter.ToDouble(buffer, offset) : BitConverter.ToSingle(buffer, offset);
+                value = (short)Math.Clamp((int)MathF.Round(f * 32767f), short.MinValue, short.MaxValue);
             }
-            return output;
-        }
-
-        if (format.Encoding == WaveFormatEncoding.Pcm && bits == 16)
-            return buffer.AsSpan(0, count).ToArray();
-
-        if (bits == 32) // 32-bit integer PCM: keep the top 16 bits
-        {
-            var samples = count / 4;
-            var output = new byte[samples * 2];
-            for (var i = 0; i < samples; i++)
+            else
             {
-                var value = (short)(BitConverter.ToInt32(buffer, i * 4) >> 16);
-                output[i * 2] = (byte)value;
-                output[i * 2 + 1] = (byte)(value >> 8);
+                value = bits switch
+                {
+                    16 => BitConverter.ToInt16(buffer, offset),
+                    24 => (short)(((sbyte)buffer[offset + 2] << 8) | buffer[offset + 1]), // top 16 bits
+                    32 => (short)(BitConverter.ToInt32(buffer, offset) >> 16),            // top 16 bits
+                    _ => 0,
+                };
             }
-            return output;
+            output[i * 2] = (byte)value;
+            output[i * 2 + 1] = (byte)(value >> 8);
         }
-
-        if (bits == 24) // 24-bit PCM: keep the top 16 bits
-        {
-            var samples = count / 3;
-            var output = new byte[samples * 2];
-            for (var i = 0; i < samples; i++)
-            {
-                var value = (short)(((sbyte)buffer[i * 3 + 2] << 8) | buffer[i * 3 + 1]);
-                output[i * 2] = (byte)value;
-                output[i * 2 + 1] = (byte)(value >> 8);
-            }
-            return output;
-        }
-
-        return []; // Unsupported format; no audio rather than noise.
+        return output;
     }
 
     public void Stop()
@@ -155,6 +195,7 @@ public sealed class SystemAudioCapture : IAudioCapture
         if (_capture is not null)
         {
             _capture.DataAvailable -= OnData;
+            _capture.RecordingStopped -= OnRecordingStopped;
             try { _capture.StopRecording(); } catch (Exception) { /* already stopping */ }
             _capture.Dispose();
             _capture = null;

@@ -144,12 +144,24 @@
 
                     <StackPanel Grid.Column="1" Margin="0,0,14,0">
                         <TextBlock Text="SCREEN TO SHARE" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
-                        <ComboBox ItemsSource="{Binding Displays}" SelectedItem="{Binding SelectedDisplay}" DisplayMemberPath="Label" />
+                        <ComboBox ItemsSource="{Binding Displays}" SelectedItem="{Binding SelectedDisplay}">
+                            <ComboBox.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding Label}" Foreground="{StaticResource TextBrush}" />
+                                </DataTemplate>
+                            </ComboBox.ItemTemplate>
+                        </ComboBox>
                     </StackPanel>
 
                     <StackPanel Grid.Column="2" Margin="0,0,20,0">
                         <TextBlock Text="QUALITY" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
-                        <ComboBox ItemsSource="{Binding Qualities}" SelectedItem="{Binding SelectedQuality}" DisplayMemberPath="Label" />
+                        <ComboBox ItemsSource="{Binding Qualities}" SelectedItem="{Binding SelectedQuality}">
+                            <ComboBox.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding Label}" Foreground="{StaticResource TextBrush}" />
+                                </DataTemplate>
+                            </ComboBox.ItemTemplate>
+                        </ComboBox>
                     </StackPanel>
 
                     <StackPanel Grid.Column="3">
