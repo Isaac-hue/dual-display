@@ -15,7 +15,7 @@ public class MirrorSessionTests
         public void Dispose() { }
         public void Emit(int count)
         {
-            for (var i = 0; i < count; i++) FrameArrived?.Invoke(new CapturedFrame(1920, 1080, TimeSpan.FromMilliseconds(i * 33), 0));
+            for (var i = 0; i < count; i++) FrameArrived?.Invoke(new CapturedFrame(1920, 1080, TimeSpan.FromMilliseconds(i * 33), 0, ReadOnlyMemory<byte>.Empty));
         }
     }
 

@@ -5,8 +5,10 @@ using System.Windows.Input;
 using System.Windows.Threading;
 using DualDisplay.Capture;
 using DualDisplay.Core.Discovery;
+using DualDisplay.Core.Dlna;
 using DualDisplay.Core.Pipeline;
 using DualDisplay.Core.Receivers;
+using DualDisplay.Core.Video;
 
 namespace DualDisplay.App;
 
@@ -14,7 +16,10 @@ public sealed class MainViewModel : ObservableObject
 {
     private static readonly TimeSpan DiscoveryWindow = TimeSpan.FromSeconds(4);
 
+    private const int FrameRate = 30;
+
     private readonly IReceiverDiscovery _discovery = CompositeDiscovery.CreateDefault();
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(5) };
     private readonly ReceiverSelection _selection = new();
     private readonly DispatcherTimer _statsTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private MirrorSession? _session;
@@ -78,11 +83,31 @@ public sealed class MainViewModel : ObservableObject
 
     private async Task StartAsync()
     {
-        // TODO: replace placeholders with the hardware H.264 encoder and per-protocol sinks (DLNA first).
-        var sinks = _selection.Selected.Select(r => (IReceiverSink)new CountingSink(r)).ToList();
-        var session = new MirrorSession(new DesktopDuplicationCapture(), new PlaceholderEncoder(), sinks);
+        var ffmpeg = FfmpegLocator.FindFfmpeg();
+        if (ffmpeg is null)
+        {
+            Status = "ffmpeg wasn't found. Install it (winget install Gyan.FFmpeg) or put ffmpeg.exe next to this app.";
+            return;
+        }
+
+        Status = "Choosing a video encoder...";
+        var codec = await FfmpegLocator.PickCodecAsync(ffmpeg);
+        if (codec is null)
+        {
+            Status = "ffmpeg couldn't encode H.264 on this PC.";
+            return;
+        }
+
+        var encoder = new FfmpegEncoder(ffmpeg, codec, FrameRate);
+        encoder.Failed += message => Dispatch(() => Status = $"Video encoder stopped: {message}");
+        var capture = new DesktopDuplicationCapture(frameRate: FrameRate);
+        capture.Failed += message => Dispatch(() => Status = message);
+
+        var sinks = _selection.Selected.Select(CreateSink).ToList();
+        var session = new MirrorSession(capture, encoder, sinks);
         session.SinkFailed += (sink, ex) => Dispatch(() => Status = $"{sink.Receiver.Name} stopped: {ex.Message}");
 
+        Status = "Connecting to the TVs...";
         try
         {
             await session.StartAsync();
@@ -96,9 +121,16 @@ public sealed class MainViewModel : ObservableObject
 
         _session = session;
         _statsTimer.Start();
-        Status = $"Mirroring to {string.Join(" and ", _selection.Selected.Select(r => r.Name))}.";
+        Status = $"Mirroring to {string.Join(" and ", _selection.Selected.Select(r => r.Name))} using {codec}.";
         OnSessionChanged();
     }
+
+    /// <summary>DLNA is implemented; other protocols still use a sink that only counts packets.</summary>
+    private IReceiverSink CreateSink(Receiver receiver) => receiver.Protocol switch
+    {
+        ReceiverProtocol.Dlna => new DlnaSink(receiver, _http),
+        _ => new CountingSink(receiver),
+    };
 
     public async Task StopAsync()
     {
@@ -134,7 +166,7 @@ public sealed class ReceiverItem(Receiver receiver, MainViewModel owner) : Obser
 
     public Receiver Receiver { get; } = receiver;
     public string Name => Receiver.Name;
-    public string Detail => $"{Receiver.Protocol} · {Receiver.Address}{(Receiver.Model is null ? "" : " · " + Receiver.Model)}";
+    public string Detail => $"{Receiver.Protocol}{(Receiver.Protocol == ReceiverProtocol.Dlna ? "" : " (coming soon)")} · {Receiver.Address}{(Receiver.Model is null ? "" : " · " + Receiver.Model)}";
 
     public bool IsSelected
     {

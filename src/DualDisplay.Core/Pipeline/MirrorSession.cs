@@ -15,7 +15,6 @@ public sealed class MirrorSession : IAsyncDisposable
     private readonly IReadOnlyList<SinkQueue> _queues;
     private readonly CancellationTokenSource _cts = new();
     private readonly List<Task> _pumps = [];
-    private readonly object _encodeLock = new();
     private long _framesCaptured;
 
     public MirrorSession(IScreenCapture capture, IVideoEncoder encoder, IEnumerable<IReceiverSink> sinks)
@@ -40,6 +39,7 @@ public sealed class MirrorSession : IAsyncDisposable
         foreach (var queue in _queues)
             _pumps.Add(Task.Run(() => PumpAsync(queue, _cts.Token)));
 
+        _encoder.PacketReady += OnPacket;
         _encoder.RequestKeyFrame();
         _capture.FrameArrived += OnFrame;
         _capture.Start();
@@ -48,11 +48,11 @@ public sealed class MirrorSession : IAsyncDisposable
     private void OnFrame(CapturedFrame frame)
     {
         Interlocked.Increment(ref _framesCaptured);
+        _encoder.Submit(frame);
+    }
 
-        IReadOnlyList<EncodedPacket> packets;
-        lock (_encodeLock) packets = _encoder.Encode(frame);
-
-        foreach (var packet in packets)
+    private void OnPacket(EncodedPacket packet)
+    {
         foreach (var queue in _queues)
         {
             if (!queue.Channel.Writer.TryWrite(packet))
@@ -88,6 +88,8 @@ public sealed class MirrorSession : IAsyncDisposable
     {
         _capture.FrameArrived -= OnFrame;
         _capture.Stop();
+        _encoder.PacketReady -= OnPacket;
+        _encoder.Dispose();
         foreach (var queue in _queues) queue.Channel.Writer.TryComplete();
         _cts.Cancel();
         await Task.WhenAll(_pumps).ConfigureAwait(false);

@@ -3,18 +3,19 @@ using DualDisplay.Core.Receivers;
 namespace DualDisplay.Core.Pipeline;
 
 /// <summary>
-/// Stand-in until the hardware H.264 encoder lands: emits an empty packet per frame
-/// so the capture-to-sink plumbing can be exercised end to end.
+/// Emits an empty packet per frame, so the capture-to-sink plumbing can be tested without ffmpeg.
 /// </summary>
 public sealed class PlaceholderEncoder : IVideoEncoder
 {
     private volatile bool _keyFrameRequested = true;
 
-    public IReadOnlyList<EncodedPacket> Encode(CapturedFrame frame)
+    public event Action<EncodedPacket>? PacketReady;
+
+    public void Submit(CapturedFrame frame)
     {
         var isKey = _keyFrameRequested;
         _keyFrameRequested = false;
-        return [new EncodedPacket(ReadOnlyMemory<byte>.Empty, frame.Timestamp, isKey)];
+        PacketReady?.Invoke(new EncodedPacket(ReadOnlyMemory<byte>.Empty, frame.Timestamp, isKey));
     }
 
     public void RequestKeyFrame() => _keyFrameRequested = true;
@@ -22,7 +23,7 @@ public sealed class PlaceholderEncoder : IVideoEncoder
     public void Dispose() { }
 }
 
-/// <summary>Stand-in sink that only counts packets. Replace per protocol (DlnaSink, CastSink...).</summary>
+/// <summary>Sink that only counts packets. Used for receivers whose protocol isn't implemented yet, and in tests.</summary>
 public sealed class CountingSink(Receiver receiver) : IReceiverSink
 {
     private long _packets;

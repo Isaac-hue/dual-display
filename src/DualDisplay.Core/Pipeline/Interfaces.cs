@@ -5,7 +5,7 @@ namespace DualDisplay.Core.Pipeline;
 /// <summary>Captures the desktop. Implemented in DualDisplay.Capture (Windows only).</summary>
 public interface IScreenCapture : IDisposable
 {
-    /// <summary>Raised on the capture thread. The frame's texture is only valid during the callback.</summary>
+    /// <summary>Raised on the capture thread at a steady frame rate. Frame buffers are only valid during the callback.</summary>
     event Action<CapturedFrame>? FrameArrived;
 
     void Start();
@@ -15,10 +15,13 @@ public interface IScreenCapture : IDisposable
 /// <summary>Encodes frames once so every receiver gets the same stream.</summary>
 public interface IVideoEncoder : IDisposable
 {
-    /// <summary>Returns zero or more packets for the frame (hardware encoders may lag a frame or two).</summary>
-    IReadOnlyList<EncodedPacket> Encode(CapturedFrame frame);
+    /// <summary>Raised for each encoded access unit. May be raised on a background thread.</summary>
+    event Action<EncodedPacket>? PacketReady;
 
-    /// <summary>Makes the next packet a keyframe, e.g. when a receiver joins or drops data.</summary>
+    /// <summary>Queues a frame. May block briefly if the encoder is behind.</summary>
+    void Submit(CapturedFrame frame);
+
+    /// <summary>Makes the next packet a keyframe, e.g. when a receiver joins or drops data. Encoders may treat this as a hint.</summary>
     void RequestKeyFrame();
 }
 
