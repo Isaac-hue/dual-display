@@ -3,8 +3,9 @@ using DualDisplay.Core.Pipeline;
 namespace DualDisplay.Core.Dlna;
 
 /// <summary>
-/// Minimal MPEG-TS muxer for one H.264 video stream: just enough for smart TVs to play a live stream.
-/// PAT and PMT are repeated before every keyframe so a TV can join at any keyframe.
+/// Minimal MPEG-TS muxer for one H.264 video stream and, optionally, one ADTS AAC audio stream: just enough
+/// for smart TVs to play a live stream. PAT and PMT are repeated before every keyframe so a TV can join at any
+/// keyframe. The video stream carries the PCR; audio shares the same 90 kHz clock.
 /// </summary>
 public sealed class TsMuxer
 {
@@ -12,14 +13,22 @@ public sealed class TsMuxer
     private const int PayloadSize = PacketSize - 4;
     private const ushort PmtPid = 0x1000;
     private const ushort VideoPid = 0x0100;
+    private const ushort AudioPid = 0x0101;
     private const byte StreamTypeH264 = 0x1B;
+    private const byte StreamTypeAac = 0x0F; // ISO/IEC 13818-7 AAC in ADTS
+    private const byte VideoStreamId = 0xE0;
+    private const byte AudioStreamId = 0xC0;
 
     /// <summary>PTS runs ahead of PCR by this much (90 kHz units) to give the TV's decoder buffer room.</summary>
     private const long PtsDelay = 90_000 * 4 / 10;
 
+    private readonly bool _hasAudio;
     private readonly Dictionary<ushort, byte> _continuity = [];
 
-    /// <summary>Returns the TS packets for one access unit (length is a multiple of 188).</summary>
+    /// <param name="hasAudio">When true the program map advertises an AAC audio stream, so <see cref="MuxAudio"/> output plays.</param>
+    public TsMuxer(bool hasAudio = false) => _hasAudio = hasAudio;
+
+    /// <summary>Returns the TS packets for one video access unit (length is a multiple of 188).</summary>
     public byte[] Mux(EncodedPacket packet)
     {
         using var output = new MemoryStream();
@@ -30,16 +39,32 @@ public sealed class TsMuxer
         }
 
         var clock = (long)(packet.Timestamp.TotalSeconds * 90_000);
-        WritePes(output, packet.Data.Span, pts: clock + PtsDelay, pcr: clock, packet.IsKeyFrame);
+        WritePes(output, VideoPid, VideoStreamId, packet.Data.Span, pts: clock + PtsDelay, pcr: clock, randomAccess: packet.IsKeyFrame, setLength: false);
         return output.ToArray();
     }
 
-    private void WritePes(Stream output, ReadOnlySpan<byte> data, long pts, long pcr, bool isKeyFrame)
+    /// <summary>Returns the TS packets for one ADTS AAC audio frame (length is a multiple of 188).</summary>
+    public byte[] MuxAudio(EncodedAudio audio)
     {
-        // PES header: video stream 0xE0, unbounded length (allowed for video), PTS only (no B-frames, so DTS == PTS).
+        using var output = new MemoryStream();
+        var pts = (long)(audio.Timestamp.TotalSeconds * 90_000) + PtsDelay;
+        WritePes(output, AudioPid, AudioStreamId, audio.Data.Span, pts, pcr: null, randomAccess: false, setLength: true);
+        return output.ToArray();
+    }
+
+    private void WritePes(Stream output, ushort pid, byte streamId, ReadOnlySpan<byte> data, long pts, long? pcr, bool randomAccess, bool setLength)
+    {
+        // PES header: stream id, PTS only (no B-frames, so DTS == PTS). Video uses an unbounded length (allowed),
+        // audio sets the real length as some decoders expect it.
         var header = new byte[14];
         header[2] = 0x01;
-        header[3] = 0xE0;
+        header[3] = streamId;
+        if (setLength)
+        {
+            var pesLength = 8 + data.Length; // flags(2) + header-length(1) + PTS(5) + payload
+            header[4] = (byte)(pesLength >> 8);
+            header[5] = (byte)pesLength;
+        }
         header[6] = 0x80;
         header[7] = 0x80;
         header[8] = 5;
@@ -54,10 +79,14 @@ public sealed class TsMuxer
         while (offset < pes.Length)
         {
             List<byte>? adaptation = null;
-            if (first)
+            if (first && pcr is { } pcrValue)
             {
-                adaptation = [(byte)(0x10 | (isKeyFrame ? 0x40 : 0x00))]; // PCR flag, random access indicator
-                adaptation.AddRange(EncodePcr(pcr));
+                adaptation = [(byte)(0x10 | (randomAccess ? 0x40 : 0x00))]; // PCR flag, random access indicator
+                adaptation.AddRange(EncodePcr(pcrValue));
+            }
+            else if (first && randomAccess)
+            {
+                adaptation = [0x40]; // random access indicator, no PCR
             }
 
             var space = PayloadSize - (adaptation is null ? 0 : 1 + adaptation.Count);
@@ -75,7 +104,7 @@ public sealed class TsMuxer
             }
 
             var packet = new byte[PacketSize];
-            WriteHeader(packet, VideoPid, payloadStart: first, hasAdaptation: adaptation is not null);
+            WriteHeader(packet, pid, payloadStart: first, hasAdaptation: adaptation is not null);
             var position = 4;
             if (adaptation is not null)
             {
@@ -122,16 +151,30 @@ public sealed class TsMuxer
         (byte)(0xE0 | (PmtPid >> 8)), (byte)(PmtPid & 0xFF),
     ]);
 
-    private static byte[] BuildPmt() => WithCrc(
-    [
-        0x02,             // table_id: PMT
-        0xB0, 0x12,       // section_length = 18
-        0x00, 0x01,       // program_number 1
-        0xC1, 0x00, 0x00,
-        (byte)(0xE0 | (VideoPid >> 8)), (byte)(VideoPid & 0xFF), // PCR PID
-        0xF0, 0x00,       // program_info_length 0
-        StreamTypeH264, (byte)(0xE0 | (VideoPid >> 8)), (byte)(VideoPid & 0xFF), 0xF0, 0x00,
-    ]);
+    private byte[] BuildPmt()
+    {
+        // Elementary stream loop: video always, audio when this muxer carries it.
+        var elementary = new List<byte>
+        {
+            StreamTypeH264, (byte)(0xE0 | (VideoPid >> 8)), (byte)(VideoPid & 0xFF), 0xF0, 0x00,
+        };
+        if (_hasAudio)
+            elementary.AddRange([StreamTypeAac, (byte)(0xE0 | (AudioPid >> 8)), (byte)(AudioPid & 0xFF), 0xF0, 0x00]);
+
+        // section_length counts program_number..CRC: 9 fixed bytes + the ES loop + 4 CRC bytes.
+        var sectionLength = 9 + elementary.Count + 4;
+        var section = new List<byte>
+        {
+            0x02,                               // table_id: PMT
+            0xB0, (byte)sectionLength,          // section_syntax_indicator, section_length
+            0x00, 0x01,                         // program_number 1
+            0xC1, 0x00, 0x00,                   // version 0, current, section 0 of 0
+            (byte)(0xE0 | (VideoPid >> 8)), (byte)(VideoPid & 0xFF), // PCR carried on the video PID
+            0xF0, 0x00,                         // program_info_length 0
+        };
+        section.AddRange(elementary);
+        return WithCrc(section.ToArray());
+    }
 
     private static byte[] WithCrc(byte[] section)
     {

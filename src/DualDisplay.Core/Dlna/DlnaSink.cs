@@ -9,19 +9,21 @@ namespace DualDisplay.Core.Dlna;
 /// Mirrors to a DLNA smart TV: serves the stream as live MPEG-TS over HTTP and tells the TV to play that URL.
 /// TVs buffer DLNA streams, so expect a few seconds of delay.
 /// </summary>
-public sealed class DlnaSink : IReceiverSink
+public sealed class DlnaSink : IReceiverSink, IAudioReceiverSink
 {
     private readonly HttpClient _http;
-    private readonly TsMuxer _muxer = new();
+    private readonly TsMuxer _muxer;
     private LiveStreamServer? _server;
     private AvTransportClient? _transport;
 
-    public DlnaSink(Receiver receiver, HttpClient http)
+    /// <param name="includeAudio">When true the MPEG-TS stream carries the PC's system audio as well as the video.</param>
+    public DlnaSink(Receiver receiver, HttpClient http, bool includeAudio = false)
     {
         if (receiver.Protocol != ReceiverProtocol.Dlna || receiver.DescriptionUrl is null)
             throw new ArgumentException("DlnaSink needs a DLNA receiver with a description URL.", nameof(receiver));
         Receiver = receiver;
         _http = http;
+        _muxer = new TsMuxer(includeAudio);
     }
 
     public Receiver Receiver { get; }
@@ -46,6 +48,13 @@ public sealed class DlnaSink : IReceiverSink
     public ValueTask SendAsync(EncodedPacket packet, CancellationToken cancellationToken)
     {
         _server?.Broadcast(_muxer.Mux(packet), packet.IsKeyFrame);
+        return ValueTask.CompletedTask;
+    }
+
+    public ValueTask SendAudioAsync(EncodedAudio audio, CancellationToken cancellationToken)
+    {
+        // Not a keyframe: audio only reaches TVs that have already synced on a video keyframe.
+        _server?.Broadcast(_muxer.MuxAudio(audio), isKeyFrame: false);
         return ValueTask.CompletedTask;
     }
 

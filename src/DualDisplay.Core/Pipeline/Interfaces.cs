@@ -25,6 +25,26 @@ public interface IVideoEncoder : IDisposable
     void RequestKeyFrame();
 }
 
+/// <summary>Captures the PC's system audio (what's playing out of the speakers). Implemented in DualDisplay.Capture (Windows only).</summary>
+public interface IAudioCapture : IDisposable
+{
+    /// <summary>Raised with a block of interleaved little-endian 16-bit PCM. May be raised on a background thread.</summary>
+    event Action<AudioFrame>? FrameArrived;
+
+    void Start();
+    void Stop();
+}
+
+/// <summary>Encodes PCM audio to AAC once so every receiver gets the same track.</summary>
+public interface IAudioEncoder : IDisposable
+{
+    /// <summary>Raised for each encoded audio frame (ADTS AAC). May be raised on a background thread.</summary>
+    event Action<EncodedAudio>? PacketReady;
+
+    /// <summary>Queues a block of PCM audio.</summary>
+    void Submit(AudioFrame frame);
+}
+
 /// <summary>Sends the shared stream to one receiver in that receiver's protocol (DLNA, Cast, AirPlay...).</summary>
 public interface IReceiverSink : IAsyncDisposable
 {
@@ -33,4 +53,13 @@ public interface IReceiverSink : IAsyncDisposable
     Task ConnectAsync(CancellationToken cancellationToken);
 
     ValueTask SendAsync(EncodedPacket packet, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// A receiver that can also carry an audio track alongside the video (DLNA, Cast). The engine only forwards
+/// audio to sinks that implement this, and only once they have started on a video keyframe.
+/// </summary>
+public interface IAudioReceiverSink
+{
+    ValueTask SendAudioAsync(EncodedAudio audio, CancellationToken cancellationToken);
 }

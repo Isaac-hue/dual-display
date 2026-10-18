@@ -10,7 +10,7 @@ namespace DualDisplay.Core.Cast;
 /// Mirrors to a Chromecast or Google TV: opens Google's Default Media Receiver on the device and has it play
 /// a live HLS stream served from this PC. Like DLNA, the device buffers a few seconds.
 /// </summary>
-public sealed class CastSink : IReceiverSink
+public sealed class CastSink : IReceiverSink, IAudioReceiverSink
 {
     /// <summary>Google's Default Media Receiver, which every Cast device has.</summary>
     internal const string DefaultMediaReceiverAppId = "CC1AD845";
@@ -21,17 +21,20 @@ public sealed class CastSink : IReceiverSink
     private static readonly TimeSpan ReplyTimeout = TimeSpan.FromSeconds(15);
 
     private readonly CancellationTokenSource _cts = new();
+    private readonly bool _includeAudio;
     private CastChannel? _channel;
     private HlsServer? _server;
     private string? _transportId, _sessionId;
     private Task? _loadTask;
     private Exception? _failure;
 
-    public CastSink(Receiver receiver)
+    /// <param name="includeAudio">When true the HLS stream carries the PC's system audio as well as the video.</param>
+    public CastSink(Receiver receiver, bool includeAudio = false)
     {
         if (receiver.Protocol != ReceiverProtocol.GoogleCast)
             throw new ArgumentException("CastSink needs a Google Cast receiver.", nameof(receiver));
         Receiver = receiver;
+        _includeAudio = includeAudio;
     }
 
     public Receiver Receiver { get; }
@@ -44,7 +47,7 @@ public sealed class CastSink : IReceiverSink
 
     public async Task ConnectAsync(CancellationToken cancellationToken)
     {
-        _server = new HlsServer(IPAddress.Any);
+        _server = new HlsServer(IPAddress.Any, hasAudio: _includeAudio);
         _server.Start();
         var localAddress = AdvertisedAddress ?? DlnaSink.LocalAddressFacing(Receiver.Address);
         StreamUrl = new Uri($"http://{localAddress}:{_server.Port}{HlsServer.PlaylistPath}");
@@ -130,6 +133,13 @@ public sealed class CastSink : IReceiverSink
     {
         if (_failure is { } failure) throw failure;
         _server?.Add(packet);
+        return ValueTask.CompletedTask;
+    }
+
+    public ValueTask SendAudioAsync(EncodedAudio audio, CancellationToken cancellationToken)
+    {
+        if (_failure is { } failure) throw failure;
+        _server?.AddAudio(audio);
         return ValueTask.CompletedTask;
     }
 
