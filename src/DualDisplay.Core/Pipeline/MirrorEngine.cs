@@ -6,6 +6,8 @@ namespace DualDisplay.Core.Pipeline;
 /// Captures once, encodes once, and fans the packets out to every connected receiver.
 /// Receivers can join and leave at any time: capture and encoding start with the first receiver
 /// and stop after the last one leaves. Each receiver drains its own queue, so a slow one can't stall the others.
+/// When <see cref="AudioEnabled"/> is set and audio factories were supplied, the PC's system audio is captured and
+/// encoded alongside the video and fanned out to the receivers that can carry a soundtrack.
 /// </summary>
 public sealed class MirrorEngine : IAsyncDisposable
 {
@@ -13,22 +15,35 @@ public sealed class MirrorEngine : IAsyncDisposable
 
     private readonly Func<IScreenCapture> _captureFactory;
     private readonly Func<IVideoEncoder> _encoderFactory;
+    private readonly Func<IAudioCapture>? _audioCaptureFactory;
+    private readonly Func<IAudioEncoder>? _audioEncoderFactory;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _queuesLock = new();
     private List<SinkQueue> _queues = [];
     private IScreenCapture? _capture;
     private IVideoEncoder? _encoder;
+    private IAudioCapture? _audioCapture;
+    private IAudioEncoder? _audioEncoder;
     private long _framesCaptured;
 
-    public MirrorEngine(Func<IScreenCapture> captureFactory, Func<IVideoEncoder> encoderFactory)
+    public MirrorEngine(Func<IScreenCapture> captureFactory, Func<IVideoEncoder> encoderFactory,
+        Func<IAudioCapture>? audioCaptureFactory = null, Func<IAudioEncoder>? audioEncoderFactory = null)
     {
         _captureFactory = captureFactory;
         _encoderFactory = encoderFactory;
+        _audioCaptureFactory = audioCaptureFactory;
+        _audioEncoderFactory = audioEncoderFactory;
     }
 
     public long FramesCaptured => Interlocked.Read(ref _framesCaptured);
 
     public bool IsRunning => _capture is not null;
+
+    /// <summary>
+    /// Whether to also capture and send the PC's system audio. Read when the pipeline (re)starts, so change it
+    /// and call <see cref="RestartAsync"/> to apply it while mirroring. Has no effect without audio factories.
+    /// </summary>
+    public bool AudioEnabled { get; set; }
 
     public IReadOnlyList<IReceiverSink> Sinks { get { lock (_queuesLock) return _queues.Select(q => q.Sink).ToList(); } }
 
@@ -62,8 +77,8 @@ public sealed class MirrorEngine : IAsyncDisposable
     }
 
     /// <summary>
-    /// Rebuilds capture and the encoder from the factories while receivers stay connected, so a changed
-    /// screen or quality takes effect live. Each receiver resumes at the first keyframe of the new encoder.
+    /// Rebuilds capture and the encoders from the factories while receivers stay connected, so a changed
+    /// screen, quality or audio setting takes effect live. Each receiver resumes at the first keyframe of the new encoder.
     /// Does nothing when not running.
     /// </summary>
     public async Task RestartAsync(CancellationToken cancellationToken = default)
@@ -124,10 +139,31 @@ public sealed class MirrorEngine : IAsyncDisposable
         _capture = _captureFactory();
         _capture.FrameArrived += OnFrame;
         _capture.Start();
+
+        if (AudioEnabled && _audioCaptureFactory is not null && _audioEncoderFactory is not null)
+        {
+            _audioEncoder = _audioEncoderFactory();
+            _audioEncoder.PacketReady += OnAudioPacket;
+            _audioCapture = _audioCaptureFactory();
+            _audioCapture.FrameArrived += OnAudioFrame;
+            _audioCapture.Start();
+        }
     }
 
     private void StopPipeline()
     {
+        if (_audioCapture is not null)
+        {
+            _audioCapture.FrameArrived -= OnAudioFrame;
+            _audioCapture.Dispose();
+            _audioCapture = null;
+        }
+        if (_audioEncoder is not null)
+        {
+            _audioEncoder.PacketReady -= OnAudioPacket;
+            _audioEncoder.Dispose();
+            _audioEncoder = null;
+        }
         if (_capture is not null)
         {
             _capture.FrameArrived -= OnFrame;
@@ -149,11 +185,14 @@ public sealed class MirrorEngine : IAsyncDisposable
         _encoder?.Submit(frame);
     }
 
+    private void OnAudioFrame(AudioFrame frame) => _audioEncoder?.Submit(frame);
+
     private void OnPacket(EncodedPacket packet)
     {
         List<SinkQueue> queues;
         lock (_queuesLock) queues = _queues;
 
+        var unit = new StreamUnit(packet, null);
         foreach (var queue in queues)
         {
             // A receiver that joined late or dropped data can only resume decoding at a keyframe.
@@ -163,7 +202,7 @@ public sealed class MirrorEngine : IAsyncDisposable
                 queue.WaitingForKeyFrame = false;
             }
 
-            if (!queue.Channel.Writer.TryWrite(packet))
+            if (!queue.Channel.Writer.TryWrite(unit))
             {
                 queue.MarkDropped();
                 queue.WaitingForKeyFrame = true;
@@ -172,14 +211,36 @@ public sealed class MirrorEngine : IAsyncDisposable
         }
     }
 
+    private void OnAudioPacket(EncodedAudio audio)
+    {
+        List<SinkQueue> queues;
+        lock (_queuesLock) queues = _queues;
+
+        var unit = new StreamUnit(null, audio);
+        foreach (var queue in queues)
+        {
+            // Audio only starts once the receiver has synced on a video keyframe, and a dropped audio frame just
+            // goes missing: unlike video, the next one decodes on its own, so there's no keyframe to ask for.
+            if (queue.WaitingForKeyFrame) continue;
+            if (!queue.Channel.Writer.TryWrite(unit)) queue.MarkDropped();
+        }
+    }
+
     private async Task PumpAsync(SinkQueue queue)
     {
         try
         {
-            await foreach (var packet in queue.Channel.Reader.ReadAllAsync(queue.Cancellation).ConfigureAwait(false))
+            await foreach (var unit in queue.Channel.Reader.ReadAllAsync(queue.Cancellation).ConfigureAwait(false))
             {
-                await queue.Sink.SendAsync(packet, queue.Cancellation).ConfigureAwait(false);
-                queue.MarkSent();
+                if (unit.Video is { } video)
+                {
+                    await queue.Sink.SendAsync(video, queue.Cancellation).ConfigureAwait(false);
+                    queue.MarkSent();
+                }
+                else if (unit.Audio is { } audio && queue.Sink is IAudioReceiverSink audioSink)
+                {
+                    await audioSink.SendAudioAsync(audio, queue.Cancellation).ConfigureAwait(false);
+                }
             }
         }
         catch (OperationCanceledException) when (queue.Cancellation.IsCancellationRequested)
@@ -206,6 +267,9 @@ public sealed class MirrorEngine : IAsyncDisposable
         }
     }
 
+    /// <summary>One item in a receiver's queue: either a video packet or an audio frame.</summary>
+    private readonly record struct StreamUnit(EncodedPacket? Video, EncodedAudio? Audio);
+
     private sealed class SinkQueue(IReceiverSink sink)
     {
         private readonly CancellationTokenSource _cts = new();
@@ -213,8 +277,8 @@ public sealed class MirrorEngine : IAsyncDisposable
 
         public IReceiverSink Sink { get; } = sink;
 
-        public Channel<EncodedPacket> Channel { get; } = System.Threading.Channels.Channel.CreateBounded<EncodedPacket>(
-            new BoundedChannelOptions(QueueCapacity) { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
+        public Channel<StreamUnit> Channel { get; } = System.Threading.Channels.Channel.CreateBounded<StreamUnit>(
+            new BoundedChannelOptions(QueueCapacity) { SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.Wait });
 
         public Task? Pump { get; set; }
         public volatile bool WaitingForKeyFrame = true;

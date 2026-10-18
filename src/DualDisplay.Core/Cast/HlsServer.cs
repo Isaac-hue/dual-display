@@ -30,7 +30,7 @@ public sealed class HlsServer : IAsyncDisposable
 
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _cts = new();
-    private readonly TsMuxer _muxer = new();
+    private readonly TsMuxer _muxer;
     private readonly LinkedList<Segment> _segments = new();
     private readonly object _lock = new();
     private MemoryStream? _current;
@@ -38,12 +38,19 @@ public sealed class HlsServer : IAsyncDisposable
     private long _nextSequence;
     private Task? _acceptLoop;
 
-    public HlsServer(IPAddress bindAddress, int port = 0) => _listener = new TcpListener(bindAddress, port);
+    public HlsServer(IPAddress bindAddress, int port = 0, bool hasAudio = false)
+    {
+        _listener = new TcpListener(bindAddress, port);
+        _muxer = new TsMuxer(hasAudio);
+    }
 
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
     /// <summary>Completed segments currently available.</summary>
     public int SegmentCount { get { lock (_lock) return _segments.Count; } }
+
+    /// <summary>The bytes of the oldest completed segment, for tests.</summary>
+    internal byte[] DebugFirstSegment() { lock (_lock) return _segments.First().Data; }
 
     public void Start()
     {
@@ -64,6 +71,16 @@ public sealed class HlsServer : IAsyncDisposable
             }
             if (_current is null) return; // Wait for the first keyframe.
             _current.Write(_muxer.Mux(packet));
+        }
+    }
+
+    /// <summary>Adds one audio frame to the current segment. Ignored until the first video keyframe opens a segment.</summary>
+    public void AddAudio(EncodedAudio audio)
+    {
+        lock (_lock)
+        {
+            if (_current is null) return; // No segment open yet; audio before the first keyframe has nowhere to go.
+            _current.Write(_muxer.MuxAudio(audio));
         }
     }
 

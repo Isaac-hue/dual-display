@@ -53,11 +53,12 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private DateTime _lastPreview;
     private DisplayOption? _selectedDisplay;
     private QualityOption _selectedQuality;
+    private bool _audioEnabled;
 
     public MainViewModel(Dispatcher dispatcher)
     {
         _dispatcher = dispatcher;
-        _engine = new MirrorEngine(CreateCapture, CreateEncoder);
+        _engine = new MirrorEngine(CreateCapture, CreateEncoder, CreateAudioCapture, CreateAudioEncoder);
         _engine.SinkFailed += (sink, ex) => Ui(() => OnSinkFailed(sink, ex));
         _engine.FrameCaptured += OnFrameCaptured;
 
@@ -111,6 +112,37 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     public DisplayOption? SelectedDisplay { get => _selectedDisplay; set { if (SetField(ref _selectedDisplay, value)) ApplyLiveSettingChange("screen"); } }
     public QualityOption SelectedQuality { get => _selectedQuality; set { if (SetField(ref _selectedQuality, value)) ApplyLiveSettingChange("quality"); } }
+
+    /// <summary>Whether to also send this PC's sound to the TVs (Chromecast and DLNA; browser viewers stay video-only for now).</summary>
+    public bool AudioEnabled { get => _audioEnabled; set { if (SetField(ref _audioEnabled, value)) ApplyAudioChange(); } }
+
+    private void ApplyAudioChange()
+    {
+        _engine.AudioEnabled = AudioEnabled;
+        if (IsMirroring) _ = ReapplyAudioAsync();
+    }
+
+    /// <summary>Rebuilds the TV streams with or without the soundtrack when audio is toggled mid-mirror.</summary>
+    private async Task ReapplyAudioAsync()
+    {
+        Notice = AudioEnabled ? "Turning the sound on…" : "Turning the sound off…";
+        try
+        {
+            // The soundtrack is muxed into each TV's own stream, so reconnect the TVs to rebuild it.
+            foreach (var item in Receivers.Where(r => r.IsActive && r.Viewer is null).ToList())
+            {
+                await DisconnectAsync(item);
+                await ConnectAsync(item);
+            }
+            await _engine.RestartAsync(); // make sure the engine's audio capture matches, even if only a browser viewer is left.
+            if (Notice.StartsWith("Turning the sound", StringComparison.Ordinal)) Notice = "";
+        }
+        catch (Exception ex)
+        {
+            Notice = $"Couldn't change the sound: {ex.Message}";
+        }
+        OnReceiversChanged();
+    }
 
     /// <summary>When a setting changes mid-stream, rebuild the pipeline so it takes effect without the user reconnecting.</summary>
     private void ApplyLiveSettingChange(string what)
@@ -283,8 +315,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         item.SetConnecting();
         OnReceiversChanged();
         IReceiverSink sink = item.Viewer is { } viewer ? new BrowserSink(viewer)
-            : item.Receiver.Protocol == ReceiverProtocol.GoogleCast ? new CastSink(item.Receiver)
-            : new DlnaSink(item.Receiver, _http);
+            : item.Receiver.Protocol == ReceiverProtocol.GoogleCast ? new CastSink(item.Receiver, AudioEnabled)
+            : new DlnaSink(item.Receiver, _http, AudioEnabled);
         try
         {
             await Task.Run(() => _engine.AddAsync(sink));
@@ -340,6 +372,15 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         var encoder = new FfmpegEncoder(_ffmpeg!, _codec!, FrameRate, SelectedQuality.BitrateKbps);
         encoder.Failed += message => Ui(() => Notice = $"The video encoder stopped: {message}");
+        return encoder;
+    }
+
+    private IAudioCapture CreateAudioCapture() => new SystemAudioCapture();
+
+    private IAudioEncoder CreateAudioEncoder()
+    {
+        var encoder = new FfmpegAacEncoder(_ffmpeg!);
+        encoder.Failed += message => Ui(() => Notice = $"The audio encoder stopped: {message}");
         return encoder;
     }
 

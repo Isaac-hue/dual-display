@@ -154,9 +154,10 @@
 
                     <StackPanel Grid.Column="3">
                         <TextBlock Text="AUDIO" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
-                        <CheckBox Style="{StaticResource ToggleSwitch}" IsEnabled="False" Height="34"
-                                  ToolTipService.ShowOnDisabled="True" ToolTip="Coming soon: send this PC's sound too.">
-                            <TextBlock Text="Coming soon" Foreground="{StaticResource MutedBrush}" FontSize="12" />
+                        <CheckBox Style="{StaticResource ToggleSwitch}" Height="34"
+                                  IsChecked="{Binding AudioEnabled}"
+                                  ToolTip="Send this PC's sound to the TVs along with the picture (Chromecast and smart TVs).">
+                            <TextBlock Text="Send this PC's sound" FontSize="12" />
                         </CheckBox>
                     </StackPanel>
                 </Grid>
