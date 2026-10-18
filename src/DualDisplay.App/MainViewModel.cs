@@ -27,7 +27,11 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private const int FrameRate = 30;
     private const int PreviewWidth = 640;
     private static readonly TimeSpan DiscoveryWindow = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan AutoDiscoverGap = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan PreviewInterval = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>A TV must be missing from this many scans in a row before it's dropped, so one missed scan doesn't make it flicker.</summary>
+    private const int MissesBeforeDrop = 4;
 
     private readonly Dispatcher _dispatcher;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(5) };
