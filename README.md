@@ -1,6 +1,6 @@
 # Dual Display
 
-A Windows app that mirrors your screen to **two screens at the same time**: smart TVs, Macs, phones and anything else with a modern web browser. It is modeled on AirParrot 3.
+A Windows app that mirrors your screen to **two screens at the same time**: smart TVs, Chromecasts and Google TVs, Macs, phones and anything else with a modern web browser. It is modeled on AirParrot 3.
 
 ## Install
 
@@ -12,6 +12,7 @@ The installer isn't code-signed yet, so Windows may show "Windows protected your
 
 1. Open **Dual Display**. The window lists the screens it can mirror to.
 2. **Smart TVs (DLNA)**: most Samsung, LG and Sony TVs on the same network show up on their own.
+   **Chromecast and Google TV**: Chromecasts and TVs with Google TV or Android TV built in show up on their own too.
 3. **A Mac, another PC, a phone, or a TV with a web browser**: open the address shown under "Add a Mac, TV or phone" (for example `http://192.168.0.12:7210`) in its browser. You can also scan the QR code. It then appears in the list. Click anywhere on that page to make it full screen.
 4. Click **Connect** next to up to two screens. The preview shows what they display.
 
@@ -21,12 +22,14 @@ Closing the window keeps Dual Display running in the notification area. Use the 
 |---|---|---|
 | Browser (Safari, Chrome, Edge, Firefox, many TV browsers) | WebSocket stream played with Media Source Extensions | well under a second |
 | DLNA smart TV | MPEG-TS over HTTP, started with UPnP AVTransport | 2 to 10 seconds (TVs buffer) |
+| Chromecast / Google TV | Google's Default Media Receiver plays a live HLS stream from the PC | 3 to 6 seconds |
 
 ## How it works
 
 ```
 Desktop Duplication ──► one H.264 encode ──┬──► browser viewer (fragmented MP4 over WebSocket)
-   (any monitor, 30 fps)   (ffmpeg: NVIDIA,   └──► DLNA TV (MPEG-TS over HTTP)
+   (any monitor, 30 fps)   (ffmpeg: NVIDIA,   ├──► DLNA TV (MPEG-TS over HTTP)
+                                              └──► Chromecast (live HLS over HTTP, Cast V2 control)
                             Intel, AMD or
                             Media Foundation)
 ```
@@ -36,9 +39,9 @@ The screen is captured and encoded once and shared by every receiver. Each recei
 | Project | What it is |
 |---|---|
 | `src/DualDisplay.App` | WPF app: AirParrot-style window, tray icon, live preview |
-| `src/DualDisplay.Core` | `MirrorEngine` fan-out, ffmpeg encoder, DLNA sender, browser receiver (HTTP + WebSocket server, fMP4 muxer, viewer page) |
+| `src/DualDisplay.Core` | `MirrorEngine` fan-out, ffmpeg encoder, DLNA sender, Cast sender (Cast V2 channel, HLS server), browser receiver (HTTP + WebSocket server, fMP4 muxer, viewer page) |
 | `src/DualDisplay.Capture` | DXGI Desktop Duplication capture, monitor list |
-| `tests/DualDisplay.Core.Tests` | xUnit tests, including end-to-end DLNA and browser streams checked with ffprobe |
+| `tests/DualDisplay.Core.Tests` | xUnit tests, including end-to-end DLNA, Cast (against a fake Chromecast) and browser streams checked with ffprobe |
 | `installer/` | Inno Setup script; CI builds `DualDisplay-Setup.exe` |
 
 ## Build from source
@@ -55,6 +58,7 @@ Needs the .NET 8 SDK. When running from source, put `ffmpeg.exe` on PATH (`winge
 
 - **Extend mode** (using a TV as an extra screen rather than a copy). This needs a virtual display driver.
 - **Audio**.
-- **AirPlay and Google Cast receivers.** AirPlay screen mirroring encrypts the stream key with Apple's FairPlay. No open-source project implements the sending side, and doing it means reverse-engineering Apple's protection. That carries legal risk (anti-circumvention law such as the DMCA) and can break with any Apple update. Macs and iPhones are supported through the browser receiver instead. Google Cast mirroring is planned through Google's open-source Open Screen library.
+- **AirPlay.** In progress. AirPlay screen mirroring encrypts the stream key with Apple's FairPlay. No open-source project implements the sending side, and doing it means reverse-engineering Apple's protection. That carries legal risk (anti-circumvention law such as the DMCA) and can break with any Apple update. Until then, Macs and iPhones work through the browser receiver.
+- **Low-delay Chromecast.** Chromecasts currently play a live HLS stream, which adds a few seconds of delay. Cast's own screen-mirroring protocol (Google's Open Screen library) would cut that to under a second.
 
 Research notes on protocols and libraries: [docs/research.md](docs/research.md).
