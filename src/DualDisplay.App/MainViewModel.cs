@@ -100,8 +100,27 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public ImageSource? QrCode { get => _qrCode; private set => SetField(ref _qrCode, value); }
     public ImageSource? Preview => _preview;
 
-    public DisplayOption? SelectedDisplay { get => _selectedDisplay; set => SetField(ref _selectedDisplay, value); }
-    public QualityOption SelectedQuality { get => _selectedQuality; set => SetField(ref _selectedQuality, value); }
+    public DisplayOption? SelectedDisplay { get => _selectedDisplay; set { if (SetField(ref _selectedDisplay, value)) ApplyLiveSettingChange("screen"); } }
+    public QualityOption SelectedQuality { get => _selectedQuality; set { if (SetField(ref _selectedQuality, value)) ApplyLiveSettingChange("quality"); } }
+
+    /// <summary>When a setting changes mid-stream, rebuild the pipeline so it takes effect without the user reconnecting.</summary>
+    private void ApplyLiveSettingChange(string what)
+    {
+        if (!IsMirroring) return;
+        Notice = $"Applying the new {what}…";
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _engine.RestartAsync();
+                Ui(() => { if (Notice == $"Applying the new {what}…") Notice = ""; });
+            }
+            catch (Exception ex)
+            {
+                Ui(() => Notice = $"Couldn't apply the new {what}: {ex.Message}");
+            }
+        });
+    }
 
     public async Task InitializeAsync()
     {

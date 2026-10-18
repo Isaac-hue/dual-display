@@ -135,23 +135,21 @@
                         <Border Background="{StaticResource WindowBrush}" CornerRadius="9" Padding="3">
                             <StackPanel Orientation="Horizontal">
                                 <RadioButton Content="Mirror" IsChecked="True" GroupName="Mode" Style="{StaticResource SegmentButton}" />
-                                <RadioButton Content="Extend" GroupName="Mode" Style="{StaticResource SegmentButton}" IsEnabled="False"
+                                <RadioButton Content="Extend (soon)" GroupName="Mode" Style="{StaticResource SegmentButton}" IsEnabled="False"
                                              ToolTipService.ShowOnDisabled="True"
-                                             ToolTip="Coming soon: use a TV as an extra screen instead of a copy of this one." />
+                                             ToolTip="Not available yet: extending needs a virtual display driver. For now Dual Display shows a copy of this screen." />
                             </StackPanel>
                         </Border>
                     </StackPanel>
 
                     <StackPanel Grid.Column="1" Margin="0,0,14,0">
                         <TextBlock Text="SCREEN TO SHARE" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
-                        <ComboBox ItemsSource="{Binding Displays}" SelectedItem="{Binding SelectedDisplay}" DisplayMemberPath="Label"
-                                  IsEnabled="{Binding CanChangeSettings}" />
+                        <ComboBox ItemsSource="{Binding Displays}" SelectedItem="{Binding SelectedDisplay}" DisplayMemberPath="Label" />
                     </StackPanel>
 
                     <StackPanel Grid.Column="2" Margin="0,0,20,0">
                         <TextBlock Text="QUALITY" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
-                        <ComboBox ItemsSource="{Binding Qualities}" SelectedItem="{Binding SelectedQuality}" DisplayMemberPath="Label"
-                                  IsEnabled="{Binding CanChangeSettings}" />
+                        <ComboBox ItemsSource="{Binding Qualities}" SelectedItem="{Binding SelectedQuality}" DisplayMemberPath="Label" />
                     </StackPanel>
 
                     <StackPanel Grid.Column="3">
