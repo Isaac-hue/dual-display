@@ -1,215 +1,343 @@
 using System.Collections.ObjectModel;
-using System.ComponentModel;
+using System.IO;
+using System.Net;
 using System.Net.Http;
-using System.Runtime.CompilerServices;
-using System.Windows.Input;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using DualDisplay.Capture;
+using DualDisplay.Core.Browser;
 using DualDisplay.Core.Discovery;
 using DualDisplay.Core.Dlna;
 using DualDisplay.Core.Pipeline;
 using DualDisplay.Core.Receivers;
 using DualDisplay.Core.Video;
+using QRCoder;
 
 namespace DualDisplay.App;
 
-public sealed class MainViewModel : ObservableObject
+public sealed record DisplayOption(string Label, DisplayInfo Info);
+
+public sealed record QualityOption(string Label, int BitrateKbps);
+
+public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 {
-    private static readonly TimeSpan DiscoveryWindow = TimeSpan.FromSeconds(4);
-
+    public const int MaxScreens = 2;
     private const int FrameRate = 30;
+    private const int PreviewWidth = 640;
+    private static readonly TimeSpan DiscoveryWindow = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan PreviewInterval = TimeSpan.FromMilliseconds(250);
 
-    private readonly IReceiverDiscovery _discovery = CompositeDiscovery.CreateDefault();
+    private readonly Dispatcher _dispatcher;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(5) };
-    private readonly ReceiverSelection _selection = new();
-    private readonly DispatcherTimer _statsTimer = new() { Interval = TimeSpan.FromSeconds(1) };
-    private MirrorSession? _session;
-    private string _status = "Searching for TVs...";
+    private readonly SsdpDiscovery _ssdp = new();
+    private readonly MdnsDiscovery _mdns = new();
+    private readonly Dictionary<IPAddress, string> _deviceNames = [];
+    private readonly BrowserReceiverHost _host = new();
+    private readonly MirrorEngine _engine;
+    private string? _ffmpeg, _codec;
+    private bool _searching, _isMirroring;
+    private string _notice = "", _encoderText = "Checking the video encoder…", _viewerUrl = "";
+    private ImageSource? _qrCode;
+    private WriteableBitmap? _preview;
+    private DateTime _lastPreview;
+    private DisplayOption? _selectedDisplay;
+    private QualityOption _selectedQuality;
 
-    public MainViewModel()
+    public MainViewModel(Dispatcher dispatcher)
     {
-        RefreshCommand = new RelayCommand(async () => await RefreshAsync(), () => _session is null);
-        StartStopCommand = new RelayCommand(async () => await ToggleAsync(), () => _session is not null || _selection.Selected.Count > 0);
-        _statsTimer.Tick += (_, _) => UpdateStats();
+        _dispatcher = dispatcher;
+        _engine = new MirrorEngine(CreateCapture, CreateEncoder);
+        _engine.SinkFailed += (sink, ex) => Ui(() => OnSinkFailed(sink, ex));
+        _engine.FrameCaptured += OnFrameCaptured;
+
+        _host.NameResolver = address => { lock (_deviceNames) return _deviceNames.GetValueOrDefault(address); };
+        _host.ViewerJoined += viewer => Ui(() => AddViewer(viewer));
+        _host.ViewerLeft += viewer => Ui(() => _ = RemoveViewerAsync(viewer));
+
+        Qualities = [new("Balanced", 8000), new("Best quality", 14000), new("Low bandwidth", 4000)];
+        _selectedQuality = Qualities[0];
+        Displays = LoadDisplays();
+        _selectedDisplay = Displays.FirstOrDefault();
+
+        RefreshCommand = new RelayCommand(RefreshAsync, () => !_searching);
+        CopyUrlCommand = new RelayCommand(() => Clipboard.SetText(ViewerUrl));
     }
 
     public ObservableCollection<ReceiverItem> Receivers { get; } = [];
-
+    public IReadOnlyList<DisplayOption> Displays { get; }
+    public IReadOnlyList<QualityOption> Qualities { get; }
     public RelayCommand RefreshCommand { get; }
-    public RelayCommand StartStopCommand { get; }
+    public RelayCommand CopyUrlCommand { get; }
 
-    public string StartStopLabel => _session is null ? "Start" : "Stop";
+    public bool HasReceivers => Receivers.Count > 0;
 
-    public string Status
+    public string EmptyText => _searching
+        ? "Looking for screens on your network…"
+        : "No screens found yet. Turn on a DLNA TV, or open the address below in a browser on your Mac or TV.";
+
+    public bool IsMirroring { get => _isMirroring; private set { if (SetField(ref _isMirroring, value)) OnPropertyChanged(nameof(CanChangeSettings)); } }
+
+    public bool CanChangeSettings => !Receivers.Any(r => r.IsActive);
+
+    public string Headline => IsMirroring ? "Mirroring your screen" : "Ready to mirror";
+
+    public string Subhead
     {
-        get => _status;
-        private set => SetField(ref _status, value);
+        get
+        {
+            var live = Receivers.Where(r => r.IsMirroring).Select(r => r.Name).ToList();
+            return live.Count == 0
+                ? $"Pick up to {MaxScreens} screens on the left and click Connect. Each one shows a copy of this PC's screen."
+                : $"Showing this screen on {string.Join(" and ", live)}.";
+        }
     }
 
+    public string Notice { get => _notice; private set => SetField(ref _notice, value); }
+    public string EncoderText { get => _encoderText; private set => SetField(ref _encoderText, value); }
+    public string ViewerUrl { get => _viewerUrl; private set => SetField(ref _viewerUrl, value); }
+    public ImageSource? QrCode { get => _qrCode; private set => SetField(ref _qrCode, value); }
+    public ImageSource? Preview => _preview;
+
+    public DisplayOption? SelectedDisplay { get => _selectedDisplay; set => SetField(ref _selectedDisplay, value); }
+    public QualityOption SelectedQuality { get => _selectedQuality; set => SetField(ref _selectedQuality, value); }
+
+    public async Task InitializeAsync()
+    {
+        _host.Start();
+        ViewerUrl = _host.ViewerUrl.ToString();
+        QrCode = CreateQrCode(ViewerUrl);
+
+        var refresh = RefreshAsync();
+        _ffmpeg = FfmpegLocator.FindFfmpeg();
+        if (_ffmpeg is null)
+        {
+            EncoderText = "Video encoder missing";
+            Notice = "ffmpeg.exe wasn't found next to Dual Display. Reinstall the app to fix this.";
+        }
+        else
+        {
+            _codec = await FfmpegLocator.PickCodecAsync(_ffmpeg);
+            EncoderText = _codec is null ? "No working H.264 encoder" : $"Encoder: {FriendlyCodec(_codec)} · {FrameRate} fps";
+            if (_codec is null) Notice = "ffmpeg couldn't encode video on this PC.";
+        }
+        await refresh;
+    }
+
+    /// <summary>Searches for DLNA TVs, and for AirPlay/Cast names used to label browser viewers.</summary>
     public async Task RefreshAsync()
     {
-        Status = "Searching for TVs...";
-        _selection.Clear();
-        Receivers.Clear();
-
-        var found = await _discovery.DiscoverAsync(DiscoveryWindow);
-        foreach (var receiver in found)
-            Receivers.Add(new ReceiverItem(receiver, this));
-
-        Status = found.Count == 0
-            ? "No TVs found. Check that the TVs are on and on the same network as this PC."
-            : $"Found {found.Count} receiver(s). Pick up to {ReceiverSelection.MaxReceivers}.";
-        OnSelectionChanged();
-    }
-
-    internal bool TrySelect(Receiver receiver, bool selected)
-    {
-        if (!selected) _selection.Deselect(receiver);
-        else if (!_selection.TrySelect(receiver)) return false;
-        OnSelectionChanged();
-        return true;
-    }
-
-    private void OnSelectionChanged()
-    {
-        foreach (var item in Receivers) item.RefreshSelectable(_selection.IsFull);
-        StartStopCommand.RaiseCanExecuteChanged();
-    }
-
-    private async Task ToggleAsync()
-    {
-        if (_session is null) await StartAsync();
-        else await StopAsync();
-    }
-
-    private async Task StartAsync()
-    {
-        var ffmpeg = FfmpegLocator.FindFfmpeg();
-        if (ffmpeg is null)
-        {
-            Status = "ffmpeg wasn't found. Install it (winget install Gyan.FFmpeg) or put ffmpeg.exe next to this app.";
-            return;
-        }
-
-        Status = "Choosing a video encoder...";
-        var codec = await FfmpegLocator.PickCodecAsync(ffmpeg);
-        if (codec is null)
-        {
-            Status = "ffmpeg couldn't encode H.264 on this PC.";
-            return;
-        }
-
-        var encoder = new FfmpegEncoder(ffmpeg, codec, FrameRate);
-        encoder.Failed += message => Dispatch(() => Status = $"Video encoder stopped: {message}");
-        var capture = new DesktopDuplicationCapture(frameRate: FrameRate);
-        capture.Failed += message => Dispatch(() => Status = message);
-
-        var sinks = _selection.Selected.Select(CreateSink).ToList();
-        var session = new MirrorSession(capture, encoder, sinks);
-        session.SinkFailed += (sink, ex) => Dispatch(() => Status = $"{sink.Receiver.Name} stopped: {ex.Message}");
-
-        Status = "Connecting to the TVs...";
+        if (_searching) return;
+        SetSearching(true);
         try
         {
-            await session.StartAsync();
+            var dlna = _ssdp.DiscoverAsync(DiscoveryWindow);
+            var named = _mdns.DiscoverAsync(DiscoveryWindow);
+            await Task.WhenAll(dlna, named).ContinueWith(_ => { });
+
+            if (named.IsCompletedSuccessfully)
+                lock (_deviceNames)
+                    foreach (var device in named.Result) _deviceNames[device.Address] = device.Name;
+
+            var tvs = dlna.IsCompletedSuccessfully ? dlna.Result : [];
+            foreach (var tv in tvs.Where(tv => Receivers.All(r => r.Receiver.Id != tv.Id)))
+                Receivers.Add(new ReceiverItem(tv, null, ToggleAsync));
+            foreach (var gone in Receivers.Where(r => r.Viewer is null && !r.IsActive && tvs.All(tv => tv.Id != r.Receiver.Id)).ToList())
+                Receivers.Remove(gone);
+        }
+        finally
+        {
+            SetSearching(false);
+            OnReceiversChanged();
+        }
+    }
+
+    private void SetSearching(bool value)
+    {
+        _searching = value;
+        RefreshCommand.RaiseCanExecuteChanged();
+        OnPropertyChanged(nameof(EmptyText));
+    }
+
+    private void AddViewer(BrowserViewer viewer)
+    {
+        Receivers.Add(new ReceiverItem(viewer.Receiver, viewer, ToggleAsync));
+        OnReceiversChanged();
+    }
+
+    private async Task RemoveViewerAsync(BrowserViewer viewer)
+    {
+        var item = Receivers.FirstOrDefault(r => r.Viewer == viewer);
+        if (item is null) return;
+        Receivers.Remove(item);
+        if (item.Sink is { } sink) await _engine.RemoveAsync(sink);
+        OnReceiversChanged();
+    }
+
+    private async Task ToggleAsync(ReceiverItem item)
+    {
+        Notice = "";
+        if (item.IsActive) await DisconnectAsync(item);
+        else await ConnectAsync(item);
+        OnReceiversChanged();
+    }
+
+    private async Task ConnectAsync(ReceiverItem item)
+    {
+        if (Receivers.Count(r => r.IsActive) >= MaxScreens)
+        {
+            Notice = $"Dual Display mirrors to {MaxScreens} screens at a time. Disconnect one first.";
+            return;
+        }
+        if (_ffmpeg is null || _codec is null)
+        {
+            Notice = "The video encoder isn't working, so mirroring can't start. Reinstall Dual Display.";
+            return;
+        }
+
+        item.SetConnecting();
+        OnReceiversChanged();
+        IReceiverSink sink = item.Viewer is { } viewer ? new BrowserSink(viewer) : new DlnaSink(item.Receiver, _http);
+        try
+        {
+            await Task.Run(() => _engine.AddAsync(sink));
+            item.Sink = sink;
+            item.SetMirroring();
         }
         catch (Exception ex)
         {
-            await session.DisposeAsync();
-            Status = $"Could not start: {ex.Message}";
-            return;
+            await sink.DisposeAsync();
+            item.SetFailed(FriendlyError(ex));
         }
-
-        _session = session;
-        _statsTimer.Start();
-        Status = $"Mirroring to {string.Join(" and ", _selection.Selected.Select(r => r.Name))} using {codec}.";
-        OnSessionChanged();
     }
 
-    /// <summary>DLNA is implemented; other protocols still use a sink that only counts packets.</summary>
-    private IReceiverSink CreateSink(Receiver receiver) => receiver.Protocol switch
+    private async Task DisconnectAsync(ReceiverItem item)
     {
-        ReceiverProtocol.Dlna => new DlnaSink(receiver, _http),
-        _ => new CountingSink(receiver),
+        if (item.Sink is { } sink)
+        {
+            item.Sink = null;
+            await Task.Run(() => _engine.RemoveAsync(sink));
+        }
+        item.SetReady();
+    }
+
+    public async Task StopAllAsync()
+    {
+        foreach (var item in Receivers.Where(r => r.IsActive).ToList()) await DisconnectAsync(item);
+        OnReceiversChanged();
+    }
+
+    private void OnSinkFailed(IReceiverSink sink, Exception ex)
+    {
+        var item = Receivers.FirstOrDefault(r => r.Sink == sink);
+        if (item is null) return;
+        item.Sink = null;
+        item.SetFailed(FriendlyError(ex));
+        OnReceiversChanged();
+    }
+
+    private void OnReceiversChanged()
+    {
+        IsMirroring = Receivers.Any(r => r.IsMirroring);
+        OnPropertyChanged(nameof(HasReceivers));
+        OnPropertyChanged(nameof(CanChangeSettings));
+        OnPropertyChanged(nameof(Headline));
+        OnPropertyChanged(nameof(Subhead));
+        OnPropertyChanged(nameof(EmptyText));
+    }
+
+    private IScreenCapture CreateCapture() => new DesktopDuplicationCapture(SelectedDisplay?.Info, FrameRate);
+
+    private IVideoEncoder CreateEncoder()
+    {
+        var encoder = new FfmpegEncoder(_ffmpeg!, _codec!, FrameRate, SelectedQuality.BitrateKbps);
+        encoder.Failed += message => Ui(() => Notice = $"The video encoder stopped: {message}");
+        return encoder;
+    }
+
+    /// <summary>Shrinks a few frames a second into the preview, off the UI thread.</summary>
+    private void OnFrameCaptured(CapturedFrame frame)
+    {
+        var now = DateTime.UtcNow;
+        if (now - _lastPreview < PreviewInterval || frame.Pixels.IsEmpty) return;
+        _lastPreview = now;
+
+        var width = Math.Min(PreviewWidth, frame.Width);
+        var height = Math.Max(1, frame.Height * width / frame.Width);
+        var small = new byte[width * height * 4];
+        var source = frame.Pixels.Span;
+        for (var y = 0; y < height; y++)
+        {
+            var sourceRow = y * frame.Height / height * frame.Width;
+            for (var x = 0; x < width; x++)
+            {
+                var from = (sourceRow + x * frame.Width / width) * 4;
+                source.Slice(from, 4).CopyTo(small.AsSpan((y * width + x) * 4, 4));
+            }
+        }
+
+        Ui(() =>
+        {
+            if (_preview is null || _preview.PixelWidth != width || _preview.PixelHeight != height)
+            {
+                _preview = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgr32, null);
+                OnPropertyChanged(nameof(Preview));
+            }
+            _preview.WritePixels(new Int32Rect(0, 0, width, height), small, width * 4, 0);
+        });
+    }
+
+    private static IReadOnlyList<DisplayOption> LoadDisplays()
+    {
+        try
+        {
+            return DesktopDuplicationCapture.ListDisplays().Select((d, i) => new DisplayOption(d.Label(i + 1), d)).ToList();
+        }
+        catch (Exception)
+        {
+            return [];
+        }
+    }
+
+    private static ImageSource CreateQrCode(string text)
+    {
+        using var generator = new QRCodeGenerator();
+        using var data = generator.CreateQrCode(text, QRCodeGenerator.ECCLevel.M);
+        var png = new PngByteQRCode(data).GetGraphic(8);
+        var image = new BitmapImage();
+        image.BeginInit();
+        image.CacheOption = BitmapCacheOption.OnLoad;
+        image.StreamSource = new MemoryStream(png);
+        image.EndInit();
+        image.Freeze();
+        return image;
+    }
+
+    private static string FriendlyCodec(string codec) => codec switch
+    {
+        "h264_nvenc" => "NVIDIA graphics",
+        "h264_qsv" => "Intel graphics",
+        "h264_amf" => "AMD graphics",
+        "h264_mf" => "Windows Media Foundation",
+        "libx264" => "software",
+        _ => codec,
     };
 
-    public async Task StopAsync()
+    private static string FriendlyError(Exception ex) => ex switch
     {
-        if (_session is null) return;
-        _statsTimer.Stop();
-        await _session.DisposeAsync();
-        _session = null;
-        Status = "Stopped.";
-        OnSessionChanged();
-    }
+        HttpRequestException or TaskCanceledException => $"The TV didn't respond: {ex.Message}",
+        IOException => "The browser page was closed",
+        _ => ex.Message,
+    };
 
-    private void OnSessionChanged()
+    private void Ui(Action action) => _dispatcher.BeginInvoke(action);
+
+    public async ValueTask DisposeAsync()
     {
-        OnPropertyChanged(nameof(StartStopLabel));
-        RefreshCommand.RaiseCanExecuteChanged();
-        StartStopCommand.RaiseCanExecuteChanged();
+        await _engine.DisposeAsync();
+        await _host.DisposeAsync();
+        _ssdp.Dispose();
+        _http.Dispose();
     }
-
-    private void UpdateStats()
-    {
-        if (_session is null) return;
-        var sinks = string.Join(", ", _session.Stats.Select(s => $"{s.ReceiverName}: {s.PacketsSent} sent, {s.PacketsDropped} dropped"));
-        Status = $"Captured {_session.FramesCaptured} frames. {sinks}";
-    }
-
-    private static void Dispatch(Action action) => System.Windows.Application.Current.Dispatcher.BeginInvoke(action);
-}
-
-public sealed class ReceiverItem(Receiver receiver, MainViewModel owner) : ObservableObject
-{
-    private bool _isSelected;
-    private bool _isSelectable = true;
-
-    public Receiver Receiver { get; } = receiver;
-    public string Name => Receiver.Name;
-    public string Detail => $"{Receiver.Protocol}{(Receiver.Protocol == ReceiverProtocol.Dlna ? "" : " (coming soon)")} · {Receiver.Address}{(Receiver.Model is null ? "" : " · " + Receiver.Model)}";
-
-    public bool IsSelected
-    {
-        get => _isSelected;
-        set
-        {
-            if (value == _isSelected || !owner.TrySelect(Receiver, value)) return;
-            SetField(ref _isSelected, value);
-        }
-    }
-
-    public bool IsSelectable
-    {
-        get => _isSelectable;
-        private set => SetField(ref _isSelectable, value);
-    }
-
-    internal void RefreshSelectable(bool selectionFull) => IsSelectable = _isSelected || !selectionFull;
-}
-
-public abstract class ObservableObject : INotifyPropertyChanged
-{
-    public event PropertyChangedEventHandler? PropertyChanged;
-
-    protected void OnPropertyChanged([CallerMemberName] string? name = null) =>
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
-
-    protected void SetField<T>(ref T field, T value, [CallerMemberName] string? name = null)
-    {
-        if (EqualityComparer<T>.Default.Equals(field, value)) return;
-        field = value;
-        OnPropertyChanged(name);
-    }
-}
-
-public sealed class RelayCommand(Func<Task> execute, Func<bool> canExecute) : ICommand
-{
-    public event EventHandler? CanExecuteChanged;
-
-    public bool CanExecute(object? parameter) => canExecute();
-
-    public async void Execute(object? parameter) => await execute();
-
-    public void RaiseCanExecuteChanged() => CanExecuteChanged?.Invoke(this, EventArgs.Empty);
 }
