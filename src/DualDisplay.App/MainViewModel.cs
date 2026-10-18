@@ -8,6 +8,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using DualDisplay.Capture;
 using DualDisplay.Core.Browser;
+using DualDisplay.Core.Cast;
 using DualDisplay.Core.Discovery;
 using DualDisplay.Core.Dlna;
 using DualDisplay.Core.Pipeline;
@@ -79,7 +80,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     public string EmptyText => _searching
         ? "Looking for screens on your network…"
-        : "No screens found yet. Turn on a DLNA TV, or open the address below in a browser on your Mac or TV.";
+        : "No screens found yet. Turn on a smart TV or Chromecast on this network, or open the address below in a browser on your Mac or TV.";
 
     public bool IsMirroring { get => _isMirroring; private set { if (SetField(ref _isMirroring, value)) OnPropertyChanged(nameof(CanChangeSettings)); } }
 
@@ -148,7 +149,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         await refresh;
     }
 
-    /// <summary>Searches for DLNA TVs, and for AirPlay/Cast names used to label browser viewers.</summary>
+    /// <summary>Searches for DLNA TVs and Chromecasts, and for AirPlay names used to label browser viewers.</summary>
     public async Task RefreshAsync()
     {
         if (_searching) return;
@@ -163,7 +164,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 lock (_deviceNames)
                     foreach (var device in named.Result) _deviceNames[device.Address] = device.Name;
 
-            var tvs = dlna.IsCompletedSuccessfully ? dlna.Result : [];
+            var tvs = (dlna.IsCompletedSuccessfully ? dlna.Result : [])
+                .Concat(named.IsCompletedSuccessfully ? named.Result.Where(d => d.Protocol == ReceiverProtocol.GoogleCast) : [])
+                .ToList();
             foreach (var tv in tvs.Where(tv => Receivers.All(r => r.Receiver.Id != tv.Id)))
                 Receivers.Add(new ReceiverItem(tv, null, ToggleAsync));
             foreach (var gone in Receivers.Where(r => r.Viewer is null && !r.IsActive && tvs.All(tv => tv.Id != r.Receiver.Id)).ToList())
@@ -221,7 +224,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
         item.SetConnecting();
         OnReceiversChanged();
-        IReceiverSink sink = item.Viewer is { } viewer ? new BrowserSink(viewer) : new DlnaSink(item.Receiver, _http);
+        IReceiverSink sink = item.Viewer is { } viewer ? new BrowserSink(viewer)
+            : item.Receiver.Protocol == ReceiverProtocol.GoogleCast ? new CastSink(item.Receiver)
+            : new DlnaSink(item.Receiver, _http);
         try
         {
             await Task.Run(() => _engine.AddAsync(sink));
@@ -231,7 +236,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         catch (Exception ex)
         {
             await sink.DisposeAsync();
-            item.SetFailed(FriendlyError(ex));
+            item.SetFailed(FriendlyError(item, ex));
         }
     }
 
@@ -256,7 +261,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         var item = Receivers.FirstOrDefault(r => r.Sink == sink);
         if (item is null) return;
         item.Sink = null;
-        item.SetFailed(FriendlyError(ex));
+        item.SetFailed(FriendlyError(item, ex));
         OnReceiversChanged();
     }
 
@@ -347,10 +352,11 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _ => codec,
     };
 
-    private static string FriendlyError(Exception ex) => ex switch
+    private static string FriendlyError(ReceiverItem item, Exception ex) => ex switch
     {
-        HttpRequestException or TaskCanceledException => $"The TV didn't respond: {ex.Message}",
-        IOException => "The browser page was closed",
+        HttpRequestException or TaskCanceledException or TimeoutException or System.Net.Sockets.SocketException => $"The TV didn't respond: {ex.Message}",
+        IOException when item.Viewer is not null => "The browser page was closed",
+        System.Security.Authentication.AuthenticationException => "Couldn't open a secure connection to the Chromecast",
         _ => ex.Message,
     };
 
