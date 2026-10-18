@@ -6,4 +6,5 @@ namespace DualDisplay.Core.Pipeline;
 public readonly record struct CapturedFrame(int Width, int Height, TimeSpan Timestamp, nint NativeTexture, ReadOnlyMemory<byte> Pixels);
 
 /// <summary>One encoded H.264 access unit in Annex B format, shared by every receiver.</summary>
-public sealed record EncodedPacket(ReadOnlyMemory<byte> Data, TimeSpan Timestamp, bool IsKeyFrame);
+/// <param name="Width">Picture width, or 0 if the encoder doesn't report it.</param>
+public sealed record EncodedPacket(ReadOnlyMemory<byte> Data, TimeSpan Timestamp, bool IsKeyFrame, int Width = 0, int Height = 0);

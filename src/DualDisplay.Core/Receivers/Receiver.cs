@@ -9,6 +9,9 @@ public enum ReceiverProtocol
     GoogleCast,
     AirPlay,
     Miracast,
+
+    /// <summary>A web browser (on a Mac, TV, phone...) that opened the Dual Display viewer page.</summary>
+    Browser,
 }
 
 /// <summary>A TV or streaming device found on the local network.</summary>
