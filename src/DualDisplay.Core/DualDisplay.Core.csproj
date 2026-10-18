@@ -9,6 +9,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Browser\viewer.html" LogicalName="DualDisplay.Core.Browser.viewer.html" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="DualDisplay.Core.Tests" />
   </ItemGroup>
 

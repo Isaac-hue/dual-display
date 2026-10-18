@@ -9,6 +9,13 @@ using static Vortice.Direct3D11.D3D11;
 
 namespace DualDisplay.Capture;
 
+/// <summary>A monitor that can be captured: which GPU it hangs off and its position on that GPU.</summary>
+public sealed record DisplayInfo(int AdapterIndex, int OutputIndex, string DeviceName, int Width, int Height, bool IsPrimary)
+{
+    /// <summary>"Display 1 · 2560 × 1440 (main)"</summary>
+    public string Label(int number) => $"Display {number} · {Width} × {Height}{(IsPrimary ? " (main)" : "")}";
+}
+
 /// <summary>
 /// Captures one monitor with DXGI Desktop Duplication and emits frames at a steady rate.
 /// Desktop Duplication only reports changes, so when the screen is still the last image is repeated:
@@ -17,40 +24,88 @@ namespace DualDisplay.Capture;
 [SupportedOSPlatform("windows8.0")]
 public sealed class DesktopDuplicationCapture : IScreenCapture
 {
-    private readonly int _outputIndex;
+    private static readonly TimeSpan RecoverRetryDelay = TimeSpan.FromMilliseconds(250);
+
+    private readonly DisplayInfo? _display;
     private readonly TimeSpan _frameInterval;
     private ID3D11Device? _device;
     private ID3D11DeviceContext? _context;
     private IDXGIOutputDuplication? _duplication;
     private ID3D11Texture2D? _staging;
     private byte[] _pixels = [];
+    private int _width, _height;
     private bool _hasImage;
     private Thread? _thread;
     private volatile bool _running;
 
-    /// <param name="outputIndex">Monitor index on the primary GPU (0 = main display).</param>
-    public DesktopDuplicationCapture(int outputIndex = 0, int frameRate = 30)
+    /// <param name="display">The monitor to capture; null for the main display.</param>
+    public DesktopDuplicationCapture(DisplayInfo? display = null, int frameRate = 30)
     {
-        _outputIndex = outputIndex;
+        _display = display;
         _frameInterval = TimeSpan.FromSeconds(1.0 / frameRate);
     }
 
     public event Action<CapturedFrame>? FrameArrived;
 
-    /// <summary>Raised if capture stops on its own, e.g. the desktop switched to a secure screen.</summary>
-    public event Action<string>? Failed;
+    /// <summary>Lists every monitor on every GPU, main display first.</summary>
+    public static IReadOnlyList<DisplayInfo> ListDisplays()
+    {
+        var displays = new List<DisplayInfo>();
+        using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+        for (uint a = 0; factory.EnumAdapters1(a, out var adapter).Success; a++)
+        {
+            using (adapter)
+            {
+                for (uint o = 0; adapter.EnumOutputs(o, out var output).Success; o++)
+                {
+                    using (output)
+                    {
+                        var desc = output.Description;
+                        if (!desc.AttachedToDesktop) continue;
+                        var bounds = desc.DesktopCoordinates;
+                        var isPrimary = bounds.Left == 0 && bounds.Top == 0;
+                        displays.Add(new DisplayInfo((int)a, (int)o, desc.DeviceName, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top, isPrimary));
+                    }
+                }
+            }
+        }
+        return displays.OrderByDescending(d => d.IsPrimary).ToList();
+    }
 
     public void Start()
     {
         if (_running) return;
 
-        D3D11CreateDevice(null, DriverType.Hardware, DeviceCreationFlags.BgraSupport,
-            [FeatureLevel.Level_11_0], out _device).CheckError();
-        _context = _device!.ImmediateContext;
+        var display = _display ?? ListDisplays().FirstOrDefault()
+            ?? throw new InvalidOperationException("No display was found to capture.");
 
-        using var dxgiDevice = _device.QueryInterface<IDXGIDevice>();
+        using (var factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>())
+        {
+            factory.EnumAdapters1((uint)display.AdapterIndex, out var adapter).CheckError();
+            using (adapter)
+            {
+                // The device must live on the GPU that drives the monitor (matters on laptops with two GPUs).
+                D3D11CreateDevice(adapter, DriverType.Unknown, DeviceCreationFlags.BgraSupport,
+                    [FeatureLevel.Level_11_0], out _device).CheckError();
+            }
+        }
+        _context = _device!.ImmediateContext;
+        Duplicate(display);
+
+        _running = true;
+        _thread = new Thread(() => CaptureLoop(display)) { IsBackground = true, Name = "DesktopDuplication" };
+        _thread.Start();
+    }
+
+    /// <summary>(Re)creates the duplication and, if the resolution changed, the CPU readback texture.</summary>
+    private void Duplicate(DisplayInfo display)
+    {
+        _duplication?.Dispose();
+        _duplication = null;
+
+        using var dxgiDevice = _device!.QueryInterface<IDXGIDevice>();
         using var adapter = dxgiDevice.GetAdapter();
-        adapter.EnumOutputs((uint)_outputIndex, out var output).CheckError();
+        adapter.EnumOutputs((uint)display.OutputIndex, out var output).CheckError();
         using (output)
         using (var output1 = output.QueryInterface<IDXGIOutput1>())
         {
@@ -58,6 +113,11 @@ public sealed class DesktopDuplicationCapture : IScreenCapture
         }
 
         var mode = _duplication.Description.ModeDescription;
+        if (_staging is not null && mode.Width == _width && mode.Height == _height) return;
+
+        _staging?.Dispose();
+        _width = (int)mode.Width;
+        _height = (int)mode.Height;
         _staging = _device.CreateTexture2D(new Texture2DDescription
         {
             Width = mode.Width,
@@ -70,25 +130,27 @@ public sealed class DesktopDuplicationCapture : IScreenCapture
             CPUAccessFlags = CpuAccessFlags.Read,
             BindFlags = BindFlags.None,
         });
-        _pixels = new byte[mode.Width * mode.Height * 4];
-
-        _running = true;
-        _thread = new Thread(CaptureLoop) { IsBackground = true, Name = "DesktopDuplication" };
-        _thread.Start();
+        _pixels = new byte[_width * _height * 4];
+        _hasImage = false;
     }
 
-    private void CaptureLoop()
+    private void CaptureLoop(DisplayInfo display)
     {
         var clock = Stopwatch.StartNew();
-        var mode = _duplication!.Description.ModeDescription;
-        var width = (int)mode.Width;
-        var height = (int)mode.Height;
         var nextTick = TimeSpan.Zero;
 
         while (_running)
         {
+            if (_duplication is null)
+            {
+                // Lost access (resolution change, UAC prompt, lock screen). Keep retrying; TVs keep the last image.
+                Thread.Sleep(RecoverRetryDelay);
+                try { Duplicate(display); }
+                catch (SharpGen.Runtime.SharpGenException) { continue; }
+            }
+
             var wait = nextTick - clock.Elapsed;
-            var result = _duplication.AcquireNextFrame((uint)Math.Max(0, wait.TotalMilliseconds), out var info, out var resource);
+            var result = _duplication!.AcquireNextFrame((uint)Math.Max(0, wait.TotalMilliseconds), out var info, out var resource);
             if (result.Success)
             {
                 try
@@ -109,29 +171,27 @@ public sealed class DesktopDuplicationCapture : IScreenCapture
             }
             else if (result != Vortice.DXGI.ResultCode.WaitTimeout)
             {
-                // DXGI_ERROR_ACCESS_LOST: resolution change, UAC prompt or a fullscreen game took over.
-                // TODO: recreate the duplication instead of stopping.
-                _running = false;
-                Failed?.Invoke($"Screen capture stopped (0x{result.Code:X8}).");
-                break;
+                _duplication.Dispose();
+                _duplication = null;
+                continue;
             }
 
             if (clock.Elapsed < nextTick || !_hasImage) continue;
             nextTick += _frameInterval;
             if (nextTick < clock.Elapsed) nextTick = clock.Elapsed + _frameInterval; // Fell behind; don't burst.
 
-            ReadStaging(width, height);
-            FrameArrived?.Invoke(new CapturedFrame(width, height, clock.Elapsed, _staging!.NativePointer, _pixels));
+            ReadStaging();
+            FrameArrived?.Invoke(new CapturedFrame(_width, _height, clock.Elapsed, _staging!.NativePointer, _pixels));
         }
     }
 
-    private void ReadStaging(int width, int height)
+    private void ReadStaging()
     {
         var mapped = _context!.Map(_staging!, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
         try
         {
-            var rowBytes = width * 4;
-            for (var y = 0; y < height; y++)
+            var rowBytes = _width * 4;
+            for (var y = 0; y < _height; y++)
                 Marshal.Copy(mapped.DataPointer + y * (nint)mapped.RowPitch, _pixels, y * rowBytes, rowBytes);
         }
         finally

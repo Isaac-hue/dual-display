@@ -1,26 +1,47 @@
 # Dual Display
 
-A Windows app that mirrors your screen to **two smart TVs at the same time**, in the spirit of AirParrot 3.
+A Windows app that mirrors your screen to **two screens at the same time**: smart TVs, Macs, phones and anything else with a modern web browser. It is modeled on AirParrot 3.
+
+## Install
+
+Download **DualDisplay-Setup.exe** from the [preview release](../../releases/tag/preview) and double-click it. The installer puts Dual Display in Program Files with a Start Menu shortcut. It includes everything the app needs (the .NET runtime and ffmpeg) and allows the app through Windows Firewall for your local network only.
+
+The installer isn't code-signed yet, so Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**.
+
+## Use it
+
+1. Open **Dual Display**. The window lists the screens it can mirror to.
+2. **Smart TVs (DLNA)**: most Samsung, LG and Sony TVs on the same network show up on their own.
+3. **A Mac, another PC, a phone, or a TV with a web browser**: open the address shown under "Add a Mac, TV or phone" (for example `http://192.168.0.12:7210`) in its browser. You can also scan the QR code. It then appears in the list. Click anywhere on that page to make it full screen.
+4. Click **Connect** next to up to two screens. The preview shows what they display.
+
+Closing the window keeps Dual Display running in the notification area. Use the icon there to reopen or quit.
+
+| Receiver | How it connects | Delay |
+|---|---|---|
+| Browser (Safari, Chrome, Edge, Firefox, many TV browsers) | WebSocket stream played with Media Source Extensions | well under a second |
+| DLNA smart TV | MPEG-TS over HTTP, started with UPnP AVTransport | 2 to 10 seconds (TVs buffer) |
 
 ## How it works
 
 ```
-Desktop Duplication capture ──► one H.264 encode ──┬──► sink for TV 1 (DLNA / Google Cast / AirPlay)
-        (GPU texture)             (hardware)       └──► sink for TV 2
+Desktop Duplication ──► one H.264 encode ──┬──► browser viewer (fragmented MP4 over WebSocket)
+   (any monitor, 30 fps)   (ffmpeg: NVIDIA,   └──► DLNA TV (MPEG-TS over HTTP)
+                            Intel, AMD or
+                            Media Foundation)
 ```
 
-The screen is captured and encoded once. Each TV gets its own queue, so a slow TV drops frames (and asks for a keyframe) without holding back the other.
+The screen is captured and encoded once and shared by every receiver. Each receiver has its own queue, so a slow one drops frames and resumes at the next keyframe without holding back the other.
 
-## Projects
+| Project | What it is |
+|---|---|
+| `src/DualDisplay.App` | WPF app: AirParrot-style window, tray icon, live preview |
+| `src/DualDisplay.Core` | `MirrorEngine` fan-out, ffmpeg encoder, DLNA sender, browser receiver (HTTP + WebSocket server, fMP4 muxer, viewer page) |
+| `src/DualDisplay.Capture` | DXGI Desktop Duplication capture, monitor list |
+| `tests/DualDisplay.Core.Tests` | xUnit tests, including end-to-end DLNA and browser streams checked with ffprobe |
+| `installer/` | Inno Setup script; CI builds `DualDisplay-Setup.exe` |
 
-| Project | What it is | Target |
-|---|---|---|
-| `src/DualDisplay.Core` | Receiver model, SSDP (DLNA) and mDNS (Google Cast, AirPlay) discovery, two-receiver selection, `MirrorSession` fan-out pipeline, ffmpeg H.264 encoder, DLNA sender (MPEG-TS muxer, HTTP stream server, AVTransport control) | `net8.0` |
-| `src/DualDisplay.Capture` | DXGI Desktop Duplication screen capture at a steady 30 fps (Vortice) | `net8.0-windows` |
-| `src/DualDisplay.App` | WPF window: lists TVs, pick two, Start/Stop, live frame counts | `net8.0-windows` |
-| `tests/DualDisplay.Core.Tests` | xUnit tests for discovery parsing, selection and fan-out | `net8.0` |
-
-## Build and run (Windows 10 1809+ / 11)
+## Build from source
 
 ```powershell
 dotnet build DualDisplay.sln
@@ -28,17 +49,12 @@ dotnet test
 dotnet run --project src/DualDisplay.App
 ```
 
-Requires the .NET 8 SDK and **ffmpeg** (`winget install Gyan.FFmpeg`, or put `ffmpeg.exe` next to the app). The app picks the fastest H.264 encoder that works on your PC: NVIDIA NVENC, Intel Quick Sync, AMD AMF, Media Foundation, or libx264 as a fallback.
+Needs the .NET 8 SDK. When running from source, put `ffmpeg.exe` on PATH (`winget install Gyan.FFmpeg`).
 
-The PC and TVs must be on the same network. Allow the app through Windows Firewall on first run: TVs connect back to the PC to pull the stream.
+## Not done yet
 
-## Status
+- **Extend mode** (using a TV as an extra screen rather than a copy). This needs a virtual display driver.
+- **Audio**.
+- **AirPlay and Google Cast receivers.** AirPlay screen mirroring encrypts the stream key with Apple's FairPlay. No open-source project implements the sending side, and doing it means reverse-engineering Apple's protection. That carries legal risk (anti-circumvention law such as the DMCA) and can break with any Apple update. Macs and iPhones are supported through the browser receiver instead. Google Cast mirroring is planned through Google's open-source Open Screen library.
 
-- **DLNA TVs (most Samsung, LG, Sony):** implemented. Expect a few seconds of delay; TVs buffer DLNA streams.
-- **Google Cast and AirPlay:** discovered and selectable, but not sent to yet (`CountingSink` placeholder).
-- Tests cover discovery parsing, the fan-out pipeline, the encoder, and a full DLNA run against a simulated TV whose received stream is checked with ffprobe. Tests needing ffmpeg are skipped when it isn't installed.
-- Not yet verified on real Windows hardware or a real TV.
-
-Next: test against real TVs, recover capture after resolution changes, then a Google Cast sender.
-
-Research notes on protocols, libraries and risks: see `docs/research.md`.
+Research notes on protocols and libraries: [docs/research.md](docs/research.md).

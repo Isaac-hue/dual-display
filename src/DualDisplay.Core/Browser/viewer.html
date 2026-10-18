@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dual Display</title>
+<style>
+  :root { color-scheme: dark; --accent: #3b82f6; --muted: #9aa3b2; }
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; font-family: -apple-system, "Segoe UI", system-ui, sans-serif; overflow: hidden; }
+  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; visibility: hidden; }
+  body.playing video { visibility: visible; }
+  body.playing .card { display: none; }
+  body.idle-cursor { cursor: none; }
+  .card { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; text-align: center; padding: 24px; }
+  .logo { width: 88px; height: 88px; }
+  h1 { margin: 0; font-size: 34px; font-weight: 600; letter-spacing: -0.02em; }
+  p { margin: 0; color: var(--muted); font-size: 18px; max-width: 560px; line-height: 1.45; }
+  .status { display: inline-flex; align-items: center; gap: 10px; padding: 8px 16px; border-radius: 999px; background: #151a23; font-size: 15px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #f59e0b; }
+  body.ready .dot { background: #22c55e; }
+  body.offline .dot { background: #ef4444; }
+  .hint { font-size: 14px; }
+  .fs { position: fixed; right: 16px; bottom: 16px; padding: 10px 14px; border: 0; border-radius: 10px; background: rgba(20,24,32,.75); color: #fff; font: inherit; font-size: 14px; cursor: pointer; opacity: 0; transition: opacity .2s; }
+  body.show-controls .fs { opacity: 1; }
+</style>
+</head>
+<body class="connecting">
+<div class="card">
+  <svg class="logo" viewBox="0 0 88 88" aria-hidden="true">
+    <rect x="6" y="14" width="50" height="34" rx="5" fill="none" stroke="#3b82f6" stroke-width="5"/>
+    <rect x="32" y="34" width="50" height="34" rx="5" fill="#000" stroke="#60a5fa" stroke-width="5"/>
+    <path d="M44 76h26" stroke="#60a5fa" stroke-width="5" stroke-linecap="round"/>
+  </svg>
+  <h1>Dual Display</h1>
+  <div class="status"><span class="dot"></span><span id="status">Connecting to your PC…</span></div>
+  <p id="message">Keep this page open. On your PC, open Dual Display and click <b>Connect</b> next to this device.</p>
+  <p class="hint" id="hint">Tip: click anywhere to go full screen.</p>
+</div>
+<video id="screen" muted autoplay playsinline disablepictureinpicture></video>
+<button class="fs" id="fs" type="button">Full screen</button>
+<script>
+"use strict";
+// Plays the PC's screen: the PC sends fragmented MP4 over a WebSocket and Media Source Extensions play it.
+// Message layout: text = JSON control message; binary = 1 type byte (0 init segment, 1 fragment) + MP4 bytes.
+const body = document.body;
+const video = document.getElementById("screen");
+const statusText = document.getElementById("status");
+const message = document.getElementById("message");
+const MediaSourceType = window.ManagedMediaSource || window.MediaSource;
+
+let socket = null;
+let mediaSource = null;
+let sourceBuffer = null;
+let pending = [];
+
+function setState(state, text) {
+  body.classList.remove("connecting", "ready", "offline", "starting", "playing");
+  body.classList.add(state);
+  if (text) statusText.textContent = text;
+}
+
+if (!MediaSourceType) {
+  setState("offline", "This browser can't play the stream");
+  message.textContent = "Open this page in Safari, Chrome, Edge or Firefox.";
+} else {
+  connect();
+}
+
+function connect() {
+  setState("connecting", "Connecting to your PC…");
+  socket = new WebSocket(`ws://${location.host}/ws`);
+  socket.binaryType = "arraybuffer";
+  socket.onopen = () => setState("ready", "Ready");
+  socket.onmessage = onMessage;
+  socket.onclose = () => {
+    stopPlayback();
+    setState("offline", "Can't reach your PC. Retrying…");
+    setTimeout(connect, 2000);
+  };
+}
+
+function onMessage(event) {
+  if (typeof event.data === "string") {
+    const msg = JSON.parse(event.data);
+    if (msg.type === "start") setState("starting", "Starting…");
+    else if (msg.type === "config") startPlayback(msg.mime);
+    else if (msg.type === "stop") { stopPlayback(); setState("ready", "Ready"); }
+    return;
+  }
+  pending.push(new Uint8Array(event.data, 1));
+  appendNext();
+}
+
+function startPlayback(mime) {
+  stopPlayback();
+  if (!MediaSourceType.isTypeSupported(mime)) {
+    setState("offline", "This browser can't play H.264 video");
+    return;
+  }
+  mediaSource = new MediaSourceType();
+  video.disableRemotePlayback = true; // required for ManagedMediaSource on iPhone and iPad
+  video.src = URL.createObjectURL(mediaSource);
+  mediaSource.addEventListener("sourceopen", () => {
+    sourceBuffer = mediaSource.addSourceBuffer(mime);
+    sourceBuffer.addEventListener("updateend", appendNext);
+    appendNext();
+  }, { once: true });
+}
+
+function stopPlayback() {
+  pending = [];
+  sourceBuffer = null;
+  if (mediaSource) {
+    video.removeAttribute("src");
+    video.load();
+    mediaSource = null;
+  }
+}
+
+function appendNext() {
+  if (!sourceBuffer || sourceBuffer.updating || pending.length === 0) return;
+  // Init segment first, then fragments in order. If the browser falls far behind, drop fragments:
+  // the PC sends a fresh keyframe every second, and the live-edge check below jumps forward.
+  if (pending.length > 90) pending.splice(1, pending.length - 30);
+  try {
+    sourceBuffer.appendBuffer(pending.shift());
+  } catch (e) {
+    if (e.name === "QuotaExceededError") trimBuffer(0);
+  }
+}
+
+// Stay at the live edge: TVs and browsers like to build up a buffer, which would show up as delay.
+setInterval(() => {
+  if (!sourceBuffer || video.buffered.length === 0) return;
+  const end = video.buffered.end(video.buffered.length - 1);
+  const start = video.buffered.start(video.buffered.length - 1);
+  if (end - video.currentTime > 0.5 || video.currentTime < start) video.currentTime = Math.max(start, end - 0.1);
+  if (video.paused) video.play().catch(() => {});
+  if (video.readyState >= 2 && !body.classList.contains("playing")) setState("playing", "Mirroring");
+  trimBuffer(10);
+}, 250);
+
+function trimBuffer(keepSeconds) {
+  if (!sourceBuffer || sourceBuffer.updating || video.buffered.length === 0) return;
+  const cutoff = video.currentTime - keepSeconds;
+  if (cutoff - video.buffered.start(0) > 5) sourceBuffer.remove(0, cutoff);
+}
+
+function goFullScreen() {
+  const el = document.documentElement;
+  if (document.fullscreenElement || document.webkitFullscreenElement) return;
+  (el.requestFullscreen || el.webkitRequestFullscreen)?.call(el);
+}
+document.addEventListener("click", goFullScreen);
+document.getElementById("fs").addEventListener("click", goFullScreen);
+
+// Hide the cursor and the full-screen button while nobody is moving the mouse.
+let idleTimer = 0;
+document.addEventListener("mousemove", () => {
+  body.classList.add("show-controls");
+  body.classList.remove("idle-cursor");
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => { body.classList.remove("show-controls"); body.classList.add("idle-cursor"); }, 2000);
+});
+</script>
+</body>
+</html>

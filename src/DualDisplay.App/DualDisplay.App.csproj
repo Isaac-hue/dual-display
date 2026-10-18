@@ -5,8 +5,27 @@
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
     <UseWPF>true</UseWPF>
-    <ApplicationTitle>Dual Display</ApplicationTitle>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>DualDisplay</AssemblyName>
+    <RootNamespace>DualDisplay.App</RootNamespace>
+    <ApplicationIcon>Assets\DualDisplay.ico</ApplicationIcon>
+    <Product>Dual Display</Product>
+    <Version>0.2.0</Version>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Windows Forms is only used for the tray icon; keep its names out of the WPF code. -->
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\DualDisplay.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="QRCoder" Version="1.6.0" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\DualDisplay.Core\DualDisplay.Core.csproj" />

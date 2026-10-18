@@ -70,7 +70,8 @@ public sealed class FfmpegEncoder : IVideoEncoder
             "-b:v", $"{bitrateKbps}k", "-maxrate", $"{bitrateKbps}k", "-bufsize", $"{bitrateKbps / 2}k",
         };
         args.AddRange(LowLatencyOptions(codec));
-        args.AddRange(["-bsf:v", "h264_metadata=aud=insert", "-f", "h264", "pipe:1"]);
+        // Flush every packet: otherwise ffmpeg buffers ~32 KB of output, which adds latency on static screens.
+        args.AddRange(["-bsf:v", "h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "pipe:1"]);
         return args;
     }
 
@@ -131,7 +132,7 @@ public sealed class FfmpegEncoder : IVideoEncoder
     {
         // No B-frames, so output order is capture order and timestamps can be derived from the frame index.
         var timestamp = TimeSpan.FromSeconds((double)_packetIndex++ / _frameRate);
-        PacketReady?.Invoke(new EncodedPacket(unit.Data, timestamp, unit.IsKeyFrame));
+        PacketReady?.Invoke(new EncodedPacket(unit.Data, timestamp, unit.IsKeyFrame, _width, _height));
     }
 
     /// <summary>Closes ffmpeg's input and waits for it to flush the last frames.</summary>
