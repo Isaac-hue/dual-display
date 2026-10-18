@@ -14,7 +14,7 @@ The installer isn't code-signed yet, so Windows may show "Windows protected your
 2. **Smart TVs (DLNA)**: most Samsung, LG and Sony TVs on the same network show up on their own.
    **Chromecast and Google TV**: Chromecasts and TVs with Google TV or Android TV built in show up on their own too.
 3. **A Mac, another PC, a phone, or a TV with a web browser**: open the address shown under "Add a Mac, TV or phone" (for example `http://192.168.0.12:7210`) in its browser. You can also scan the QR code. It then appears in the list. Click anywhere on that page to make it full screen.
-4. Click **Connect** next to up to two screens. The preview shows what they display.
+4. Click **Connect** next to up to two screens. The preview shows what they display. Screens are found continuously, so a TV switched on later appears on its own within a few seconds. Dual Display also remembers the screens you last connected to and reconnects them automatically when they come back.
 
 Closing the window keeps Dual Display running in the notification area. Use the icon there to reopen or quit.
 
@@ -35,6 +35,8 @@ Desktop Duplication ──► one H.264 encode ──┬──► browser viewer
 ```
 
 The screen is captured and encoded once and shared by every receiver. Each receiver has its own queue, so a slow one drops frames and resumes at the next keyframe without holding back the other.
+
+Both screens are driven from that one encode and start at the same keyframe, so they stay in step at the source. Any visible difference between the two comes from the receivers themselves: a DLNA or Chromecast TV buffers a few seconds before it shows anything, and two TVs of the same make and model buffer by about the same amount. Mixing a fast receiver (the browser page, well under a second) with a buffering TV will show them a few seconds apart.
 
 | Project | What it is |
 |---|---|

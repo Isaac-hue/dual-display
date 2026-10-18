@@ -100,6 +100,34 @@ public class MirrorEngineTests
         Assert.True(engine.Stats.Single(s => s.ReceiverName == "slow").PacketsDropped > 0);
     }
 
+    [Fact]
+    public async Task RestartSwapsTheCaptureAndEncoderWhileReceiversStayConnected()
+    {
+        var captures = new List<FakeCapture>();
+        var tv = new CountingSink(Tv("a"));
+        await using var engine = new MirrorEngine(() => { var c = new FakeCapture(); captures.Add(c); return c; }, () => new PlaceholderEncoder());
+        await engine.AddAsync(tv);
+        Assert.Single(captures);
+        captures[0].Emit(5);
+        await WaitUntil(() => tv.Packets >= 5);
+
+        await engine.RestartAsync();
+
+        Assert.Equal(2, captures.Count);
+        Assert.False(captures[0].Running); // old capture stopped
+        Assert.True(captures[1].Running);  // new one running, picking up the changed screen/quality
+        captures[1].Emit(5);
+        await WaitUntil(() => tv.Packets >= 10);
+    }
+
+    [Fact]
+    public async Task RestartDoesNothingWhenNotRunning()
+    {
+        await using var engine = new MirrorEngine(() => new FakeCapture(), () => new PlaceholderEncoder());
+        await engine.RestartAsync();
+        Assert.False(engine.IsRunning);
+    }
+
     internal static async Task WaitUntil(Func<bool> condition)
     {
         var deadline = DateTime.UtcNow.AddSeconds(10);

@@ -61,6 +61,28 @@ public sealed class MirrorEngine : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Rebuilds capture and the encoder from the factories while receivers stay connected, so a changed
+    /// screen or quality takes effect live. Each receiver resumes at the first keyframe of the new encoder.
+    /// Does nothing when not running.
+    /// </summary>
+    public async Task RestartAsync(CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_capture is null) return;
+            StopPipeline();
+            lock (_queuesLock)
+                foreach (var queue in _queues) queue.WaitingForKeyFrame = true;
+            StartPipeline();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     /// <summary>Stops streaming to the receiver, and stops capture if no receivers remain.</summary>
     public async Task RemoveAsync(IReceiverSink sink)
     {

@@ -28,13 +28,21 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private const int FrameRate = 30;
     private const int PreviewWidth = 640;
     private static readonly TimeSpan DiscoveryWindow = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan AutoDiscoverGap = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan PreviewInterval = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>A TV must be missing from this many scans in a row before it's dropped, so one missed scan doesn't make it flicker.</summary>
+    private const int MissesBeforeDrop = 4;
 
     private readonly Dispatcher _dispatcher;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(5) };
     private readonly SsdpDiscovery _ssdp = new();
     private readonly MdnsDiscovery _mdns = new();
     private readonly Dictionary<IPAddress, string> _deviceNames = [];
+    private readonly Dictionary<string, int> _missCounts = [];
+    private readonly RememberedReceivers _remembered = new();
+    private readonly CancellationTokenSource _discoveryCts = new();
+    private Task? _discoveryLoop;
     private readonly BrowserReceiverHost _host = new();
     private readonly MirrorEngine _engine;
     private string? _ffmpeg, _codec;
@@ -101,8 +109,27 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public ImageSource? QrCode { get => _qrCode; private set => SetField(ref _qrCode, value); }
     public ImageSource? Preview => _preview;
 
-    public DisplayOption? SelectedDisplay { get => _selectedDisplay; set => SetField(ref _selectedDisplay, value); }
-    public QualityOption SelectedQuality { get => _selectedQuality; set => SetField(ref _selectedQuality, value); }
+    public DisplayOption? SelectedDisplay { get => _selectedDisplay; set { if (SetField(ref _selectedDisplay, value)) ApplyLiveSettingChange("screen"); } }
+    public QualityOption SelectedQuality { get => _selectedQuality; set { if (SetField(ref _selectedQuality, value)) ApplyLiveSettingChange("quality"); } }
+
+    /// <summary>When a setting changes mid-stream, rebuild the pipeline so it takes effect without the user reconnecting.</summary>
+    private void ApplyLiveSettingChange(string what)
+    {
+        if (!IsMirroring) return;
+        Notice = $"Applying the new {what}…";
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _engine.RestartAsync();
+                Ui(() => { if (Notice == $"Applying the new {what}…") Notice = ""; });
+            }
+            catch (Exception ex)
+            {
+                Ui(() => Notice = $"Couldn't apply the new {what}: {ex.Message}");
+            }
+        });
+    }
 
     public async Task InitializeAsync()
     {
@@ -124,6 +151,25 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             if (_codec is null) Notice = "ffmpeg couldn't encode video on this PC.";
         }
         await refresh;
+        _discoveryLoop = Task.Run(() => DiscoverLoopAsync(_discoveryCts.Token));
+    }
+
+    /// <summary>
+    /// Keeps looking for screens the whole time the app is open, so a TV switched on after startup
+    /// (as the church TVs are) shows up on its own within a few seconds, with no Refresh click.
+    /// </summary>
+    private async Task DiscoverLoopAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(AutoDiscoverGap, cancellationToken).ConfigureAwait(false);
+                await _dispatcher.InvokeAsync(RefreshAsync).Task.Unwrap().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { return; }
+            catch (Exception) { /* a single failed scan is not worth stopping discovery over */ }
+        }
     }
 
     /// <summary>Searches for DLNA TVs and Chromecasts, and for AirPlay names used to label browser viewers.</summary>
@@ -146,8 +192,26 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 .ToList();
             foreach (var tv in tvs.Where(tv => Receivers.All(r => r.Receiver.Id != tv.Id)))
                 Receivers.Add(new ReceiverItem(tv, null, ToggleAsync));
-            foreach (var gone in Receivers.Where(r => r.Viewer is null && !r.IsActive && tvs.All(tv => tv.Id != r.Receiver.Id)).ToList())
-                Receivers.Remove(gone);
+
+            // Only prune when the scan actually ran: a failed scan returns no TVs but shouldn't drop everything.
+            if (dlna.IsCompletedSuccessfully || named.IsCompletedSuccessfully)
+            {
+                var seen = tvs.Select(tv => tv.Id).ToHashSet(StringComparer.Ordinal);
+                foreach (var item in Receivers.Where(r => r.Viewer is null && !r.IsActive).ToList())
+                {
+                    if (seen.Contains(item.Receiver.Id)) { _missCounts.Remove(item.Receiver.Id); continue; }
+                    if (_missCounts.GetValueOrDefault(item.Receiver.Id) + 1 >= MissesBeforeDrop)
+                    {
+                        _missCounts.Remove(item.Receiver.Id);
+                        Receivers.Remove(item);
+                    }
+                    else
+                    {
+                        _missCounts[item.Receiver.Id] = _missCounts.GetValueOrDefault(item.Receiver.Id) + 1;
+                    }
+                }
+                AutoReconnectRemembered();
+            }
         }
         finally
         {
@@ -181,9 +245,26 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private async Task ToggleAsync(ReceiverItem item)
     {
         Notice = "";
-        if (item.IsActive) await DisconnectAsync(item);
+        if (item.IsActive)
+        {
+            // The user deliberately turned this screen off, so stop auto-reconnecting it.
+            if (item.Viewer is null) _remembered.Forget(item.Receiver.Id);
+            await DisconnectAsync(item);
+        }
         else await ConnectAsync(item);
         OnReceiversChanged();
+    }
+
+    /// <summary>Reconnects remembered TVs (e.g. the church's two) on their own as they're rediscovered.</summary>
+    private void AutoReconnectRemembered()
+    {
+        if (_ffmpeg is null || _codec is null) return;
+        foreach (var item in Receivers.ToList())
+        {
+            if (Receivers.Count(r => r.IsActive) >= MaxScreens) break;
+            if (item.Viewer is not null || item.State != ReceiverState.Ready) continue;
+            if (_remembered.Contains(item.Receiver.Id)) _ = ConnectAsync(item);
+        }
     }
 
     private async Task ConnectAsync(ReceiverItem item)
@@ -209,6 +290,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             await Task.Run(() => _engine.AddAsync(sink));
             item.Sink = sink;
             item.SetMirroring();
+            if (item.Viewer is null) _remembered.Remember(item.Receiver.Id); // Reconnect this TV automatically next time.
         }
         catch (Exception ex)
         {
@@ -341,8 +423,11 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        _discoveryCts.Cancel();
+        if (_discoveryLoop is not null) await _discoveryLoop.ConfigureAwait(false);
         await _engine.DisposeAsync();
         await _host.DisposeAsync();
+        _discoveryCts.Dispose();
         _ssdp.Dispose();
         _http.Dispose();
     }
