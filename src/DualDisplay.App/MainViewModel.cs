@@ -67,6 +67,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private int _captureWidth = 1920, _captureHeight = 1080;
     private QualityOption _selectedQuality;
     private bool _audioEnabled;
+    private bool _isExtend;
 
     public MainViewModel(Dispatcher dispatcher)
     {
@@ -139,6 +140,37 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     public ShareTarget? SelectedTarget { get => _selectedTarget; set { if (SetField(ref _selectedTarget, value)) ApplyLiveSettingChange("source"); } }
     public QualityOption SelectedQuality { get => _selectedQuality; set { if (SetField(ref _selectedQuality, value)) ApplyLiveSettingChange("quality"); } }
+
+    private const string ExtendHint = "Extend is on: the screens show a separate desktop, not a copy of this one. Drag the window you want on the TVs (for example PowerPoint's presenter view puts the slides on the TVs and keeps your notes here).";
+    private const string NoExtendHint = "To extend, this PC needs a second screen. If you ticked \"Set up an Extend virtual screen\" during setup, restart the PC once and it will appear. Otherwise re-run the installer and tick that box. Meanwhile the screens show a copy of this one.";
+
+    /// <summary>
+    /// Mirror shows a copy of this PC's screen on the TVs; Extend makes the TVs a separate desktop (the virtual
+    /// screen added at setup, or a real second monitor) so you can put, say, slides on the TVs and notes here.
+    /// </summary>
+    public bool IsExtend { get => _isExtend; set { if (SetField(ref _isExtend, value)) { OnPropertyChanged(nameof(IsMirrorMode)); OnModeChanged(); } } }
+
+    /// <summary>The other half of the Mirror/Extend toggle, so clicking "Mirror" turns Extend off.</summary>
+    public bool IsMirrorMode { get => !_isExtend; set { if (value) IsExtend = false; } }
+
+    private void OnModeChanged()
+    {
+        if (IsExtend) { SelectExtendedTarget(); return; }
+        if (Notice is ExtendHint or NoExtendHint) Notice = "";
+        var primary = _shareTargets.FirstOrDefault(t => t.Display is { IsPrimary: true });
+        if (primary is not null) SelectedTarget = primary; // back to a copy of the main screen
+    }
+
+    /// <summary>Picks the extended desktop to cast: a non-primary monitor (the setup virtual screen, or a real second one).</summary>
+    private void SelectExtendedTarget()
+    {
+        // Re-list displays so a virtual screen added since launch (or a monitor just plugged in) is seen.
+        _shareTargets = LoadShareTargets();
+        OnPropertyChanged(nameof(ShareTargets));
+        var extended = _shareTargets.FirstOrDefault(t => t.Display is { IsPrimary: false });
+        if (extended is not null) { SelectedTarget = extended; Notice = ExtendHint; }
+        else Notice = NoExtendHint; // leave the current source alone until a second screen appears
+    }
 
     /// <summary>Whether to also send this PC's sound to the screens (Chromecast, DLNA TVs and browser viewers).</summary>
     public bool AudioEnabled { get => _audioEnabled; set { if (SetField(ref _audioEnabled, value)) ApplyAudioChange(); } }
@@ -664,6 +696,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     /// </summary>
     public void RescanShareTargets()
     {
+        if (IsExtend) { SelectExtendedTarget(); return; } // in Extend, re-scanning looks for the second screen
+
         var current = _selectedTarget;
         _shareTargets = LoadShareTargets();
         OnPropertyChanged(nameof(ShareTargets));
