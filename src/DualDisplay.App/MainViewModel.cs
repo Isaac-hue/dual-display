@@ -18,7 +18,14 @@ using QRCoder;
 
 namespace DualDisplay.App;
 
-public sealed record DisplayOption(string Label, DisplayInfo Info);
+/// <summary>Something the user can mirror: a whole monitor, or a single application window.</summary>
+public sealed record ShareTarget(string Label, DisplayInfo? Display, WindowTarget? Window)
+{
+    public bool IsWindow => Window is not null;
+
+    public static ShareTarget ForDisplay(DisplayInfo info, int number) => new(info.Label(number), info, null);
+    public static ShareTarget ForWindow(WindowTarget window) => new($"Window · {window.Title}", null, window);
+}
 
 public sealed record QualityOption(string Label, int BitrateKbps);
 
@@ -55,7 +62,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private ImageSource? _qrCode;
     private WriteableBitmap? _preview;
     private DateTime _lastPreview;
-    private DisplayOption? _selectedDisplay;
+    private IReadOnlyList<ShareTarget> _shareTargets = [];
+    private ShareTarget? _selectedTarget;
+    private int _captureWidth = 1920, _captureHeight = 1080;
     private QualityOption _selectedQuality;
     private bool _audioEnabled;
 
@@ -72,10 +81,11 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
         Qualities = [new("Balanced", 10000), new("Best quality", 16000), new("Low bandwidth", 5000)];
         _selectedQuality = Qualities[0];
-        Displays = LoadDisplays();
-        _selectedDisplay = Displays.FirstOrDefault();
+        _shareTargets = LoadShareTargets();
+        _selectedTarget = _shareTargets.FirstOrDefault();
 
         RefreshCommand = new RelayCommand(RefreshAsync, () => !_searching);
+        RescanTargetsCommand = new RelayCommand(RescanShareTargets);
         CopyUrlCommand = new RelayCommand(() => Clipboard.SetText(ViewerUrl));
         FreezeCommand = new RelayCommand(ToggleFreeze, () => IsMirroring);
         BlackScreenCommand = new RelayCommand(ToggleBlackScreen, () => IsMirroring);
@@ -84,9 +94,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     public ObservableCollection<ReceiverItem> Receivers { get; } = [];
-    public IReadOnlyList<DisplayOption> Displays { get; }
+    public IReadOnlyList<ShareTarget> ShareTargets => _shareTargets;
     public IReadOnlyList<QualityOption> Qualities { get; }
     public RelayCommand RefreshCommand { get; }
+    public RelayCommand RescanTargetsCommand { get; }
     public RelayCommand CopyUrlCommand { get; }
     public RelayCommand FreezeCommand { get; }
     public RelayCommand BlackScreenCommand { get; }
@@ -126,7 +137,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public ImageSource? QrCode { get => _qrCode; private set => SetField(ref _qrCode, value); }
     public ImageSource? Preview => _preview;
 
-    public DisplayOption? SelectedDisplay { get => _selectedDisplay; set { if (SetField(ref _selectedDisplay, value)) ApplyLiveSettingChange("screen"); } }
+    public ShareTarget? SelectedTarget { get => _selectedTarget; set { if (SetField(ref _selectedTarget, value)) ApplyLiveSettingChange("source"); } }
     public QualityOption SelectedQuality { get => _selectedQuality; set { if (SetField(ref _selectedQuality, value)) ApplyLiveSettingChange("quality"); } }
 
     /// <summary>Whether to also send this PC's sound to the screens (Chromecast, DLNA TVs and browser viewers).</summary>
@@ -214,8 +225,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void ShowBlackScreen()
     {
-        var width = SelectedDisplay?.Info.Width ?? 1920;
-        var height = SelectedDisplay?.Info.Height ?? 1080;
+        // Match the live capture size so the engine accepts the static frame on whatever source is selected.
+        var width = _captureWidth;
+        var height = _captureHeight;
         _engine.ShowStatic(StaticFrame.Build(width, height, _settings.LogoPath), width, height);
         OnOutputChanged();
     }
@@ -567,7 +579,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(CanStartService));
     }
 
-    private IScreenCapture CreateCapture() => new DesktopDuplicationCapture(SelectedDisplay?.Info, FrameRate);
+    private IScreenCapture CreateCapture() => SelectedTarget?.Window is { } window
+        ? new WindowCapture(window.Handle, FrameRate)
+        : new DesktopDuplicationCapture(SelectedTarget?.Display, FrameRate);
 
     private IVideoEncoder CreateEncoder()
     {
@@ -594,6 +608,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     /// <summary>Shrinks a few frames a second into the preview, off the UI thread.</summary>
     private void OnFrameCaptured(CapturedFrame frame)
     {
+        // Track the live size so the black/logo screen is built to match whatever source (screen or window) is sharing.
+        if (!frame.Pixels.IsEmpty) { _captureWidth = frame.Width; _captureHeight = frame.Height; }
         var now = DateTime.UtcNow;
         if (now - _lastPreview < PreviewInterval || frame.Pixels.IsEmpty) return;
         _lastPreview = now;
@@ -623,16 +639,39 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         });
     }
 
-    private static IReadOnlyList<DisplayOption> LoadDisplays()
+    /// <summary>Everything the user can mirror right now: each monitor, then each open window.</summary>
+    private static IReadOnlyList<ShareTarget> LoadShareTargets()
     {
+        var targets = new List<ShareTarget>();
         try
         {
-            return DesktopDuplicationCapture.ListDisplays().Select((d, i) => new DisplayOption(d.Label(i + 1), d)).ToList();
+            var displays = DesktopDuplicationCapture.ListDisplays();
+            for (var i = 0; i < displays.Count; i++) targets.Add(ShareTarget.ForDisplay(displays[i], i + 1));
         }
-        catch (Exception)
+        catch (Exception) { /* no displays listed is better than crashing the picker */ }
+
+        if (WindowCapture.IsSupported)
         {
-            return [];
+            try { foreach (var window in WindowCapture.ListWindows()) targets.Add(ShareTarget.ForWindow(window)); }
+            catch (Exception) { /* a window that can't be listed just won't be offered */ }
         }
+        return targets;
+    }
+
+    /// <summary>
+    /// Rebuilds the share list so a window opened after launch (the lyrics or slides app) can be picked,
+    /// keeping the current choice selected if it's still there.
+    /// </summary>
+    public void RescanShareTargets()
+    {
+        var current = _selectedTarget;
+        _shareTargets = LoadShareTargets();
+        OnPropertyChanged(nameof(ShareTargets));
+
+        var match = current?.Window is { } w
+            ? _shareTargets.FirstOrDefault(t => t.Window?.Handle == w.Handle)
+            : _shareTargets.FirstOrDefault(t => Equals(t.Display, current?.Display));
+        SelectedTarget = match ?? _shareTargets.FirstOrDefault();
     }
 
     private static ImageSource CreateQrCode(string text)
