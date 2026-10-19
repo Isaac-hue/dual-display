@@ -67,7 +67,9 @@ public sealed class FfmpegEncoder : IVideoEncoder
             "-an", "-vf", "format=nv12",
             "-c:v", codec,
             "-g", $"{frameRate}", "-bf", "0",
-            "-b:v", $"{bitrateKbps}k", "-maxrate", $"{bitrateKbps}k", "-bufsize", $"{bitrateKbps / 2}k",
+            // A full-second rate-control buffer (rather than half) lets detailed/complex frames spend more bits,
+            // which keeps text and fine screen detail sharp instead of smearing under the bitrate cap.
+            "-b:v", $"{bitrateKbps}k", "-maxrate", $"{bitrateKbps}k", "-bufsize", $"{bitrateKbps}k",
         };
         args.AddRange(LowLatencyOptions(codec));
         // Flush every packet: otherwise ffmpeg buffers ~32 KB of output, which adds latency on static screens.

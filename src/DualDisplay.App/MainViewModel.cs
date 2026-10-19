@@ -66,7 +66,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _host.ViewerJoined += viewer => Ui(() => AddViewer(viewer));
         _host.ViewerLeft += viewer => Ui(() => _ = RemoveViewerAsync(viewer));
 
-        Qualities = [new("Balanced", 8000), new("Best quality", 14000), new("Low bandwidth", 4000)];
+        Qualities = [new("Balanced", 10000), new("Best quality", 16000), new("Low bandwidth", 5000)];
         _selectedQuality = Qualities[0];
         Displays = LoadDisplays();
         _selectedDisplay = Displays.FirstOrDefault();
@@ -375,7 +375,13 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         return encoder;
     }
 
-    private IAudioCapture CreateAudioCapture() => new SystemAudioCapture();
+    private IAudioCapture CreateAudioCapture()
+    {
+        var capture = new SystemAudioCapture();
+        // If the PC's sound can't be captured, say so instead of silently sending a silent track.
+        capture.Failed += message => Ui(() => Notice = $"Sound isn't being sent: {message}");
+        return capture;
+    }
 
     private IAudioEncoder CreateAudioEncoder()
     {
