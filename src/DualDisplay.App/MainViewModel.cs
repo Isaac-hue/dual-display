@@ -32,7 +32,15 @@ public sealed record QualityOption(string Label, int BitrateKbps);
 public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 {
     public const int MaxScreens = 2;
-    private const int FrameRate = 30;
+    private const int BaseFrameRate = 30;
+    private const int HighFrameRate = 60;
+
+    /// <summary>
+    /// 60 fps on a hardware encoder (NVIDIA NVENC, Intel Quick Sync, AMD AMF), which handle it easily and give
+    /// smoother motion and video; 30 fps on Media Foundation or software (libx264) so a weaker PC isn't overloaded.
+    /// Read when capture and encoding (re)start, by which point the codec has been detected.
+    /// </summary>
+    private int FrameRate => _codec is "h264_nvenc" or "h264_qsv" or "h264_amf" ? HighFrameRate : BaseFrameRate;
     private const int PreviewWidth = 640;
     private static readonly TimeSpan DiscoveryWindow = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan AutoDiscoverGap = TimeSpan.FromSeconds(2);
@@ -275,7 +283,13 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         _settings.LogoPath = path;
         _settings.Save();
-        if (_engine.Output == OutputMode.Black) ShowBlackScreen();
+        // Rebuild the black screen live if it's already showing; otherwise confirm so it's clear the logo was set
+        // and where it appears (it only shows on the black screen, not over the live picture).
+        var showing = _engine.Output == OutputMode.Black;
+        if (showing) ShowBlackScreen();
+        Notice = string.IsNullOrWhiteSpace(path)
+            ? ""
+            : showing ? "Logo updated on the black screen." : "Logo set. Tap \"Black screen\" to show it on the TVs.";
     }
 
     private void OnOutputChanged()

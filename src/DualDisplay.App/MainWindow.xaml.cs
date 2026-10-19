@@ -14,20 +14,15 @@ public partial class MainWindow : Window
         SourceInitialized += (_, _) => UseDarkTitleBar();
     }
 
-    /// <summary>When false, closing the window only hides it to the tray (like AirParrot).</summary>
-    public bool AllowClose { get; set; }
-
-    /// <summary>Raised the first time the window hides to the tray.</summary>
-    public event Action? HiddenToTray;
+    /// <summary>Raised when the user closes the window, so the app shuts down fully rather than lingering in the background.</summary>
+    public event Action? QuitRequested;
 
     protected override void OnClosing(CancelEventArgs e)
     {
-        if (!AllowClose)
-        {
-            e.Cancel = true;
-            Hide();
-            HiddenToTray?.Invoke();
-        }
+        // Closing the window quits Dual Display. Cancel the default close and hand off to QuitAsync, which stops
+        // mirroring cleanly and then exits the process, so it never sits invisible in Task Manager.
+        e.Cancel = true;
+        QuitRequested?.Invoke();
         base.OnClosing(e);
     }
 

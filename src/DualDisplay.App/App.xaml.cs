@@ -28,7 +28,7 @@ public partial class App : Application
             open: () => _window.ShowAndActivate(),
             stopMirroring: () => _ = _viewModel.StopAllAsync(),
             quit: () => _ = QuitAsync());
-        _window.HiddenToTray += () => _tray.ShowStillRunningHint();
+        _window.QuitRequested += () => _ = QuitAsync();
         _window.Show();
 
         try
@@ -41,16 +41,28 @@ public partial class App : Application
         }
     }
 
+    private bool _quitting;
+
     private async Task QuitAsync()
     {
-        if (_viewModel is not null) await _viewModel.DisposeAsync();
-        _tray?.Dispose();
-        if (_window is not null)
+        if (_quitting) return; // closing the window and the tray "Quit" both land here
+        _quitting = true;
+
+        _window?.Hide(); // disappear immediately, then clean up in the background
+
+        try
         {
-            _window.AllowClose = true;
-            _window.Close();
+            // Stop mirroring cleanly (STOP the Chromecast, drop firewall rules, close servers), but never let a
+            // sink that won't close keep the app alive: give shutdown a few seconds, then exit regardless.
+            if (_viewModel is not null)
+                await Task.WhenAny(_viewModel.DisposeAsync().AsTask(), Task.Delay(TimeSpan.FromSeconds(3)));
         }
-        _singleInstance?.ReleaseMutex();
-        Shutdown();
+        catch (Exception) { /* quitting regardless of a shutdown error */ }
+
+        _tray?.Dispose();
+        try { _singleInstance?.ReleaseMutex(); } catch (Exception) { }
+
+        // Guarantee the process ends, even if a capture thread or network listener is still winding down.
+        Environment.Exit(0);
     }
 }
