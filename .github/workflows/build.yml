@@ -47,6 +47,46 @@ jobs:
           Copy-Item "$($root.FullName)\bin\ffmpeg.exe" artifacts/publish/
           Copy-Item "$($root.FullName)\LICENSE.txt" artifacts/publish/ffmpeg-LICENSE.txt
 
+      - name: Bundle virtual display driver
+        shell: pwsh
+        run: |
+          # Optional "Extend" virtual screen: the MIT-licensed, SignPath-signed VirtualDrivers
+          # Virtual Display Driver, installed only if the user ticks the task in the installer
+          # (installer\vdd\install-vdd.ps1). Versions are PINNED (never "latest") to the exact
+          # assets the driver repo's own Community Scripts\silent-install.ps1 uses.
+          $vdd = "artifacts/publish/vdd"
+          New-Item -ItemType Directory -Path $vdd -Force | Out-Null
+
+          # NefCon v1.14.0 (nefarius' device/driver installer CLI): bundle x64\nefconw.exe.
+          $nefconUrl = "https://github.com/nefarius/nefcon/releases/download/v1.14.0/nefcon_v1.14.0.zip"
+          Write-Host "Downloading $nefconUrl"
+          Invoke-WebRequest $nefconUrl -OutFile nefcon.zip
+          (Get-FileHash nefcon.zip -Algorithm SHA256).Hash
+          Expand-Archive nefcon.zip -DestinationPath nefcon -Force
+          Copy-Item nefcon\x64\nefconw.exe "$vdd\nefconw.exe"
+
+          # Virtual Display Driver 25.7.23, "Driver Only" build. The asset is named "-x86" upstream
+          # but is the architecture-neutral driver package the silent-install script installs on x64.
+          $driverUrl = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip"
+          Write-Host "Downloading $driverUrl"
+          Invoke-WebRequest $driverUrl -OutFile vdd-driver.zip
+          (Get-FileHash vdd-driver.zip -Algorithm SHA256).Hash
+          Expand-Archive vdd-driver.zip -DestinationPath vdd-driver -Force
+          # The archive contains a VirtualDisplayDriver\ folder (MttVDD.inf, mttvdd.cat, MttVDD.dll).
+          $driverDir = Get-ChildItem vdd-driver -Directory -Recurse | Where-Object { Test-Path "$($_.FullName)\MttVDD.inf" } | Select-Object -First 1
+          if (-not $driverDir) { throw "VirtualDisplayDriver folder with MttVDD.inf not found in the driver zip" }
+          Copy-Item $driverDir.FullName "$vdd\VirtualDisplayDriver" -Recurse -Force
+
+          # Driver LICENSE (MIT), pinned to the same release tag.
+          Invoke-WebRequest "https://raw.githubusercontent.com/VirtualDrivers/Virtual-Display-Driver/25.7.23/LICENSE" -OutFile "$vdd\VirtualDisplayDriver-LICENSE.txt"
+
+          # Install/uninstall scripts the elevated installer runs (committed under installer\vdd\).
+          Copy-Item installer\vdd\install-vdd.ps1 "$vdd\install-vdd.ps1"
+          Copy-Item installer\vdd\uninstall-vdd.ps1 "$vdd\uninstall-vdd.ps1"
+
+          Write-Host "Staged virtual display driver into $vdd"
+          Get-ChildItem $vdd -Recurse -File | ForEach-Object { $_.FullName }
+
       - name: Build the installer
         shell: pwsh
         run: |

@@ -30,6 +30,7 @@ CloseApplications=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "extendscreen"; Description: "Set up an Extend virtual screen (installs a signed virtual-display driver)"; Flags: unchecked
 
 [Files]
 Source: "..\artifacts\publish\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -43,7 +44,13 @@ Name: "{autodesktop}\Dual Display"; Filename: "{app}\DualDisplay.exe"; Tasks: de
 ; on any network profile (Windows often marks home Wi-Fi as Public), so no firewall prompt appears.
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Dual Display"""; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Dual Display"" dir=in action=allow program=""{app}\DualDisplay.exe"" remoteip=localsubnet profile=any enable=yes"; Flags: runhidden
+; Optional Extend virtual screen: install the signed virtual-display driver only if the user ticked
+; the task. The script always exits 0, so a driver failure never fails the app install.
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\vdd\install-vdd.ps1"" -VddDir ""{app}\vdd"""; Tasks: extendscreen; Flags: runhidden waituntilterminated; StatusMsg: "Setting up the Extend virtual screen…"
 Filename: "{app}\DualDisplay.exe"; Description: "Open Dual Display"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+; Best-effort removal of the Extend virtual-display driver. Runs regardless of the task (harmless if
+; the driver was never installed) and always exits 0, so it never blocks the app uninstall.
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\vdd\uninstall-vdd.ps1"" -VddDir ""{app}\vdd"""; Flags: runhidden; RunOnceId: "RemoveExtendDriver"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Dual Display"""; Flags: runhidden; RunOnceId: "RemoveFirewallRule"
