@@ -198,10 +198,12 @@
                         <TextBlock Text="MODE" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
                         <Border Background="{StaticResource WindowBrush}" CornerRadius="9" Padding="3">
                             <StackPanel Orientation="Horizontal">
-                                <RadioButton Content="Mirror" IsChecked="True" GroupName="Mode" Style="{StaticResource SegmentButton}" />
-                                <RadioButton Content="Extend (soon)" GroupName="Mode" Style="{StaticResource SegmentButton}" IsEnabled="False"
-                                             ToolTipService.ShowOnDisabled="True"
-                                             ToolTip="Not available yet: extending needs a virtual display driver. For now Dual Display shows a copy of this screen." />
+                                <RadioButton Content="Mirror" GroupName="Mode" Style="{StaticResource SegmentButton}"
+                                             IsChecked="{Binding IsMirrorMode, Mode=TwoWay}"
+                                             ToolTip="Show a copy of this PC's screen on the TVs." />
+                                <RadioButton Content="Extend" GroupName="Mode" Style="{StaticResource SegmentButton}"
+                                             IsChecked="{Binding IsExtend, Mode=TwoWay}"
+                                             ToolTip="Make the TVs a separate desktop (slides on the TVs, notes here). Needs a second screen — set one up in the installer." />
                             </StackPanel>
                         </Border>
                     </StackPanel>
