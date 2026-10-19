@@ -147,6 +147,60 @@ public class BrowserTests
         await ProbeTrackAsync(audioTrack, "aac");
     }
 
+    /// <summary>
+    /// Sound must sit on the same media timeline as the picture. The sink drops audio until the first video
+    /// keyframe, so the first audio frame it forwards is already into the stream; it must be placed at that
+    /// true offset (measured from the shared video start), not collapsed back to zero — otherwise the audio
+    /// plays out of sync with the picture, which is the lag heard on the iPad.
+    /// </summary>
+    [RequiresFfmpegFact]
+    public async Task Audio_IsPlacedOnTheVideoTimeline_NotItsOwnZero()
+    {
+        await using var host = new BrowserReceiverHost(IPAddress.Loopback, 0);
+        host.Start();
+        var joined = new TaskCompletionSource<BrowserViewer>();
+        host.ViewerJoined += v => joined.TrySetResult(v);
+
+        using var socket = new ClientWebSocket();
+        await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{host.Port}/ws"), CancellationToken.None);
+        var viewer = await joined.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        const int sampleRate = 48000;
+        var offset = TimeSpan.FromMilliseconds(300); // audio produced before the first video keyframe is dropped
+        var video = TestMedia.EncodeFrames(20);
+        var audio = TestMedia.EncodeAudio(seconds: 0.3, sampleRate: sampleRate)
+            .Select(a => new EncodedAudio(a.Data, a.Timestamp + offset)).ToList();
+
+        var sink = new BrowserSink(viewer);
+        await sink.ConnectAsync(CancellationToken.None);
+        foreach (var p in video) await sink.SendAsync(p, CancellationToken.None); // video starts the shared timeline at 0
+        foreach (var a in audio) await sink.SendAudioAsync(a, CancellationToken.None);
+
+        var (_, frames) = await DrainAsync(socket, TimeSpan.FromSeconds(5));
+
+        var firstAudioFragment = frames.First(f => f[0] == 3);
+        var baseMediaDecodeTime = (long)ReadTfdtBaseTime(firstAudioFragment);
+
+        // The first forwarded audio frame is ~300 ms in, so it must land near 0.3 s on the timeline, not at 0.
+        var expected = (long)(offset.TotalSeconds * sampleRate); // 14400 samples
+        Assert.True(Math.Abs(baseMediaDecodeTime - expected) <= 1024,
+            $"audio placed at {baseMediaDecodeTime}, expected ~{expected} (one AAC frame tolerance)");
+    }
+
+    /// <summary>Reads the 64-bit baseMediaDecodeTime out of a fragment's tfdt box.</summary>
+    private static ulong ReadTfdtBaseTime(byte[] fragment)
+    {
+        for (var i = 0; i + 16 <= fragment.Length; i++)
+        {
+            if (fragment[i] != (byte)'t' || fragment[i + 1] != (byte)'f' || fragment[i + 2] != (byte)'d' || fragment[i + 3] != (byte)'t') continue;
+            var p = i + 8; // skip the "tfdt" fourcc (4) + version (1) + flags (3)
+            ulong value = 0;
+            for (var b = 0; b < 8; b++) value = (value << 8) | fragment[p + b];
+            return value;
+        }
+        throw new InvalidOperationException("no tfdt box in the audio fragment");
+    }
+
     private static async Task ProbeTrackAsync(IEnumerable<byte[]> messages, string expectedCodec)
     {
         var path = Path.Combine(Path.GetTempPath(), $"dualdisplay-{Guid.NewGuid():N}.mp4");
