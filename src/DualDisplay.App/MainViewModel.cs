@@ -32,7 +32,15 @@ public sealed record QualityOption(string Label, int BitrateKbps);
 public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 {
     public const int MaxScreens = 2;
-    private const int FrameRate = 30;
+    private const int BaseFrameRate = 30;
+    private const int HighFrameRate = 60;
+
+    /// <summary>
+    /// 60 fps on a hardware encoder (NVIDIA NVENC, Intel Quick Sync, AMD AMF), which handle it easily and give
+    /// smoother motion and video; 30 fps on Media Foundation or software (libx264) so a weaker PC isn't overloaded.
+    /// Read when capture and encoding (re)start, by which point the codec has been detected.
+    /// </summary>
+    private int FrameRate => _codec is "h264_nvenc" or "h264_qsv" or "h264_amf" ? HighFrameRate : BaseFrameRate;
     private const int PreviewWidth = 640;
     private static readonly TimeSpan DiscoveryWindow = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan AutoDiscoverGap = TimeSpan.FromSeconds(2);
