@@ -53,6 +53,12 @@ public interface IReceiverSink : IAsyncDisposable
     Task ConnectAsync(CancellationToken cancellationToken);
 
     ValueTask SendAsync(EncodedPacket packet, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Called when the pipeline restarts (a quality, screen or audio change) so timestamps begin again at zero.
+    /// Sinks that track a stream start should reset it here; the default is to do nothing.
+    /// </summary>
+    void OnStreamReset() { }
 }
 
 /// <summary>

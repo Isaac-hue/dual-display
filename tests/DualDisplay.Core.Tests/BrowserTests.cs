@@ -99,6 +99,96 @@ public class BrowserTests
         }
     }
 
+    /// <summary>
+    /// The full browser path end to end: once a viewer is connected, BrowserSink sends a playable video track
+    /// and an AAC audio track, and a mid-stream quality change (OnStreamReset) re-sends a fresh video init so the
+    /// page can rebuild its player instead of freezing on a broken timeline. Reassembles the real wire bytes and
+    /// checks each track decodes with ffprobe.
+    /// </summary>
+    [RequiresFfmpegFact]
+    public async Task Viewer_GetsVideoAndAudio_AndReinitsOnAQualitySwitch()
+    {
+        await using var host = new BrowserReceiverHost(IPAddress.Loopback, 0);
+        host.Start();
+        var joined = new TaskCompletionSource<BrowserViewer>();
+        host.ViewerJoined += v => joined.TrySetResult(v);
+
+        using var socket = new ClientWebSocket();
+        await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{host.Port}/ws"), CancellationToken.None);
+        var viewer = await joined.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var video = TestMedia.EncodeFrames(20);
+        var audio = TestMedia.EncodeAudio(seconds: 0.5);
+        var sink = new BrowserSink(viewer);
+        await sink.ConnectAsync(CancellationToken.None);
+
+        foreach (var p in video) await sink.SendAsync(p, CancellationToken.None);
+        foreach (var a in audio) await sink.SendAudioAsync(a, CancellationToken.None);
+        sink.OnStreamReset();                                   // the quality switch: encoders restart at time zero
+        foreach (var p in video) await sink.SendAsync(p, CancellationToken.None);
+
+        var (texts, frames) = await DrainAsync(socket, TimeSpan.FromSeconds(5));
+
+        // Control messages: start, a video config, an audio config, then a second video config after the reset.
+        Assert.Equal("""{"type":"start"}""", texts[0]);
+        Assert.Equal(2, texts.Count(t => t.Contains("\"config\"")));
+        Assert.Contains(texts, t => t.Contains("audioConfig"));
+
+        // Two video init segments (type 0) — one per stream — prove the reset re-initialised the player.
+        var videoInits = frames.Select((f, i) => (f, i)).Where(x => x.f[0] == 0).Select(x => x.i).ToList();
+        Assert.Equal(2, videoInits.Count);
+        Assert.Contains(frames, f => f[0] == 2); // one audio init segment
+
+        // First video stream (its init + fragments up to the second init) must decode as H.264.
+        var firstVideo = frames.Skip(videoInits[0]).Take(videoInits[1] - videoInits[0]).Where(f => f[0] is 0 or 1);
+        await ProbeTrackAsync(firstVideo, "h264");
+        // The audio init + its fragments must decode as AAC.
+        var audioTrack = frames.Where(f => f[0] is 2 or 3);
+        await ProbeTrackAsync(audioTrack, "aac");
+    }
+
+    private static async Task ProbeTrackAsync(IEnumerable<byte[]> messages, string expectedCodec)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"dualdisplay-{Guid.NewGuid():N}.mp4");
+        try
+        {
+            await File.WriteAllBytesAsync(path, messages.SelectMany(f => f.Skip(1)).ToArray());
+            Assert.Contains(expectedCodec, TestMedia.ProbeCodecs(path));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    /// <summary>Reads every queued message until the stream goes briefly idle or the overall budget runs out.</summary>
+    private static async Task<(List<string> Texts, List<byte[]> Frames)> DrainAsync(ClientWebSocket socket, TimeSpan budget)
+    {
+        var texts = new List<string>();
+        var binaries = new List<byte[]>();
+        var buffer = new byte[4 << 20];
+        var deadline = DateTime.UtcNow + budget;
+        while (DateTime.UtcNow < deadline)
+        {
+            using var idle = new CancellationTokenSource(TimeSpan.FromMilliseconds(600));
+            var length = 0;
+            try
+            {
+                ValueWebSocketReceiveResult result;
+                do
+                {
+                    result = await socket.ReceiveAsync(buffer.AsMemory(length), idle.Token);
+                    length += result.Count;
+                } while (!result.EndOfMessage);
+
+                if (result.MessageType == WebSocketMessageType.Text) texts.Add(Encoding.UTF8.GetString(buffer, 0, length));
+                else binaries.Add(buffer[..length]);
+            }
+            catch (OperationCanceledException) { break; } // no more messages arriving
+        }
+        return (texts, binaries);
+    }
+
     [Fact]
     public async Task ClosingThePage_RemovesTheViewer()
     {
@@ -178,6 +268,47 @@ public class Fmp4MuxerTests
         {
             File.WriteAllBytes(path, bytes.ToArray());
             Assert.Equal("h264,320,240,30", TestMedia.Probe(path));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(3, 2)]  // 48 kHz, stereo
+    [InlineData(4, 1)]  // 44.1 kHz, mono
+    public void AdtsFrame_ReadsSampleRateIndexAndChannels(int freqIndex, int channels)
+    {
+        // Build an ADTS header carrying the given sample-rate index and channel config.
+        byte[] frame = [0xFF, 0xF1, (byte)(0x40 | (freqIndex << 2) | (channels >> 2)), (byte)((channels & 0x03) << 6), 0, 0, 0xFC, 0xAA];
+        Assert.True(AdtsFrame.TryParse(frame, out var header));
+        Assert.Equal(7, header.HeaderLength);
+        Assert.Equal(freqIndex, header.SampleRateIndex);
+        Assert.Equal(channels, header.ChannelConfig);
+    }
+
+    /// <summary>The audio init segment plus its fragments must be an MP4 ffprobe decodes as AAC — what the second browser buffer plays.</summary>
+    [RequiresFfmpegFact]
+    public void AudioFmp4_IsReadByFfprobe()
+    {
+        var audio = TestMedia.EncodeAudio(seconds: 2.0, sampleRate: 48000, channels: 2);
+        Assert.True(AdtsFrame.TryParse(audio[0].Data.Span, out var first));
+
+        var muxer = new Fmp4Muxer();
+        var bytes = new List<byte>(Fmp4Muxer.AudioInitSegment(48000, first.SampleRateIndex, first.ChannelConfig));
+        foreach (var a in audio)
+        {
+            Assert.True(AdtsFrame.TryParse(a.Data.Span, out var header));
+            var raw = a.Data.ToArray()[header.HeaderLength..];
+            bytes.AddRange(muxer.AudioFragment(raw, (long)(a.Timestamp.TotalSeconds * 48000), 1024));
+        }
+
+        var path = Path.Combine(Path.GetTempPath(), $"dualdisplay-{Guid.NewGuid():N}.mp4");
+        try
+        {
+            File.WriteAllBytes(path, bytes.ToArray());
+            Assert.Contains("aac", TestMedia.ProbeCodecs(path));
         }
         finally
         {

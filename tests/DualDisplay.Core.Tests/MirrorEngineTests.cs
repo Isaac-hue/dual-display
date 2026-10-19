@@ -28,7 +28,32 @@ public class MirrorEngineTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
+    /// <summary>Counts how often the engine tells it the stream restarted, so the browser-reset path can be checked.</summary>
+    private sealed class ResettingSink(Receiver receiver) : IReceiverSink
+    {
+        public Receiver Receiver { get; } = receiver;
+        public int Resets { get; private set; }
+        public Task ConnectAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public ValueTask SendAsync(EncodedPacket packet, CancellationToken cancellationToken) => ValueTask.CompletedTask;
+        public void OnStreamReset() => Resets++;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     private static Receiver Tv(string id) => new(id, id, ReceiverProtocol.Dlna, IPAddress.Loopback, 80);
+
+    [Fact]
+    public async Task RestartTellsEachSinkTheStreamReset()
+    {
+        var tv = new ResettingSink(Tv("a"));
+        await using var engine = new MirrorEngine(() => new FakeCapture(), () => new PlaceholderEncoder());
+        await engine.AddAsync(tv);
+        Assert.Equal(0, tv.Resets);
+
+        await engine.RestartAsync();
+        await engine.RestartAsync();
+
+        Assert.Equal(2, tv.Resets); // each restart (a quality/screen/audio change) resets the sink's timeline
+    }
 
     [Fact]
     public async Task EveryFrameReachesBothReceivers()

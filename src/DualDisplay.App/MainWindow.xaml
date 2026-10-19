@@ -42,6 +42,9 @@
                                      Foreground="{StaticResource AccentBrush}" FontSize="13" FontWeight="SemiBold" Padding="0" CaretBrush="Transparent" />
                             <Button Content="Copy address" Command="{Binding CopyUrlCommand}" Style="{StaticResource BaseButton}"
                                     HorizontalAlignment="Left" Margin="0,10,0,0" Padding="10,5" FontSize="12" />
+                            <TextBlock Text="{Binding NearbyAppleDevices}" TextWrapping="Wrap" Foreground="{StaticResource WarningBrush}"
+                                       FontSize="11" Margin="0,10,0,0"
+                                       Visibility="{Binding HasNearbyAppleDevices, Converter={StaticResource Visible}}" />
                         </StackPanel>
                         <Border Grid.Column="1" Background="White" CornerRadius="6" Padding="4" Margin="10,0,0,0" VerticalAlignment="Top">
                             <Image Source="{Binding QrCode}" Width="84" Height="84" RenderOptions.BitmapScalingMode="NearestNeighbor" />
@@ -168,7 +171,7 @@
                         <TextBlock Text="AUDIO" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
                         <CheckBox Style="{StaticResource ToggleSwitch}" Height="34"
                                   IsChecked="{Binding AudioEnabled}"
-                                  ToolTip="Send this PC's sound to the TVs along with the picture (Chromecast and smart TVs).">
+                                  ToolTip="Send this PC's sound along with the picture (Chromecast, smart TVs and browser viewers). On a browser viewer, tap the screen once to allow sound.">
                             <TextBlock Text="Send this PC's sound" FontSize="12" />
                         </CheckBox>
                     </StackPanel>

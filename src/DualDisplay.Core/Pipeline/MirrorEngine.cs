@@ -89,7 +89,11 @@ public sealed class MirrorEngine : IAsyncDisposable
             if (_capture is null) return;
             StopPipeline();
             lock (_queuesLock)
-                foreach (var queue in _queues) queue.WaitingForKeyFrame = true;
+                foreach (var queue in _queues)
+                {
+                    queue.WaitingForKeyFrame = true;
+                    queue.Sink.OnStreamReset(); // the new encoder's timestamps start at zero again
+                }
             StartPipeline();
         }
         finally

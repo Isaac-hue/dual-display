@@ -14,6 +14,7 @@ public sealed class Fmp4Muxer
     private const byte NalSps = 7, NalPps = 8, NalAud = 9;
 
     private uint _sequence;
+    private uint _audioSequence;
 
     /// <summary>Builds the init segment (ftyp + moov) from a keyframe that carries SPS and PPS. Null if they're missing.</summary>
     public static byte[]? InitSegment(ReadOnlySpan<byte> keyframe, int width, int height)
@@ -128,6 +129,109 @@ public sealed class Fmp4Muxer
         return [.. moof, .. mdat];
     }
 
+    /// <summary>
+    /// Builds the audio init segment (ftyp + moov) for an AAC-LC track, played in a second Media Source buffer
+    /// alongside the video. The sample-rate index and channel config come straight from the stream's ADTS header.
+    /// </summary>
+    public static byte[] AudioInitSegment(int sampleRate, int samplingFrequencyIndex, int channelConfig)
+    {
+        // AudioSpecificConfig: 5 bits object type (2 = AAC-LC), 4 bits sample-rate index, 4 bits channel config, 3 bits of flags.
+        const int AacLc = 2;
+        var asc0 = (byte)((AacLc << 3) | ((samplingFrequencyIndex >> 1) & 0x07));
+        var asc1 = (byte)(((samplingFrequencyIndex & 0x01) << 7) | ((channelConfig & 0x0F) << 3));
+
+        var esds = FullBox("esds", 0, 0, w =>
+        {
+            // ES_Descriptor → DecoderConfigDescriptor → DecoderSpecificInfo (the AudioSpecificConfig) + SLConfigDescriptor.
+            w.U8(0x03); w.U8(25); w.U16(0); w.U8(0);                 // ES_Descriptor: ES_ID 0, no flags
+            w.U8(0x04); w.U8(17); w.U8(0x40); w.U8(0x15);            // DecoderConfig: MPEG-4 audio, audio stream
+            w.U24(0); w.U32(0); w.U32(0);                            // buffer size, max/avg bitrate (unset)
+            w.U8(0x05); w.U8(2); w.U8(asc0); w.U8(asc1);             // DecoderSpecificInfo: AudioSpecificConfig
+            w.U8(0x06); w.U8(1); w.U8(0x02);                         // SLConfigDescriptor: predefined
+        });
+        var mp4a = Box("mp4a", w =>
+        {
+            w.Zeros(6); w.U16(1);                                    // data reference index
+            w.Zeros(8);                                              // reserved
+            w.U16((ushort)Math.Clamp(channelConfig, 1, 2)); w.U16(16); // channel count, sample size
+            w.Zeros(4);                                              // pre_defined + reserved
+            w.U32((uint)sampleRate << 16);                           // 16.16 fixed-point sample rate
+            w.Bytes(esds);
+        });
+
+        var ftyp = Box("ftyp", w => { w.Ascii("isom"); w.U32(0x200); w.Ascii("isom"); w.Ascii("iso6"); w.Ascii("mp41"); });
+        var moov = Box("moov", w =>
+        {
+            w.Bytes(FullBox("mvhd", 0, 0, b =>
+            {
+                b.Zeros(8); b.U32(1000); b.U32(0);
+                b.U32(0x00010000); b.U16(0x0100); b.Zeros(10);
+                b.Matrix(); b.Zeros(24); b.U32(2);
+            }));
+            w.Bytes(Box("trak", t =>
+            {
+                t.Bytes(FullBox("tkhd", 0, 3, b =>
+                {
+                    b.Zeros(8); b.U32(1); b.Zeros(4); b.U32(0); b.Zeros(8);
+                    b.Zeros(4); b.U16(0); b.U16(0x0100); // layer, alternate group, volume (full), reserved
+                    b.Matrix(); b.U32(0); b.U32(0);      // audio track has no width/height
+                }));
+                t.Bytes(Box("mdia", m =>
+                {
+                    m.Bytes(FullBox("mdhd", 0, 0, b => { b.Zeros(8); b.U32((uint)sampleRate); b.U32(0); b.U16(0x55C4); b.U16(0); }));
+                    m.Bytes(FullBox("hdlr", 0, 0, b => { b.U32(0); b.Ascii("soun"); b.Zeros(12); b.Ascii("SoundHandler"); b.U8(0); }));
+                    m.Bytes(Box("minf", i =>
+                    {
+                        i.Bytes(FullBox("smhd", 0, 0, b => b.Zeros(4)));
+                        i.Bytes(Box("dinf", d => d.Bytes(FullBox("dref", 0, 0, b => { b.U32(1); b.Bytes(FullBox("url ", 0, 1, _ => { })); }))));
+                        i.Bytes(Box("stbl", s =>
+                        {
+                            s.Bytes(FullBox("stsd", 0, 0, b => { b.U32(1); b.Bytes(mp4a); }));
+                            s.Bytes(FullBox("stts", 0, 0, b => b.U32(0)));
+                            s.Bytes(FullBox("stsc", 0, 0, b => b.U32(0)));
+                            s.Bytes(FullBox("stsz", 0, 0, b => { b.U32(0); b.U32(0); }));
+                            s.Bytes(FullBox("stco", 0, 0, b => b.U32(0)));
+                        }));
+                    }));
+                }));
+            }));
+            w.Bytes(Box("mvex", x => x.Bytes(FullBox("trex", 0, 0, b => { b.U32(1); b.U32(1); b.U32(0); b.U32(0); b.U32(0); }))));
+        });
+
+        return [.. ftyp, .. moov];
+    }
+
+    /// <summary>Builds one audio fragment holding a single raw AAC frame (ADTS header already stripped).</summary>
+    /// <param name="decodeTime">Frame time in sample-rate units.</param>
+    /// <param name="duration">Frame length in sample-rate units (1024 for AAC-LC).</param>
+    public byte[] AudioFragment(ReadOnlySpan<byte> rawAac, long decodeTime, uint duration)
+    {
+        var data = rawAac.ToArray();
+        var sequence = ++_audioSequence;
+        byte[] BuildMoof(int dataOffset) => Box("moof", m =>
+        {
+            m.Bytes(FullBox("mfhd", 0, 0, b => b.U32(sequence)));
+            m.Bytes(Box("traf", t =>
+            {
+                t.Bytes(FullBox("tfhd", 0, 0x020000, b => b.U32(1))); // default-base-is-moof
+                t.Bytes(FullBox("tfdt", 1, 0, b => b.U64((ulong)decodeTime)));
+                t.Bytes(FullBox("trun", 0, 0x000701, b =>
+                {
+                    b.U32(1);
+                    b.U32((uint)dataOffset);
+                    b.U32(duration);
+                    b.U32((uint)data.Length);
+                    b.U32(0x02000000u); // every AAC frame is a sync sample
+                }));
+            }));
+        });
+
+        var moof = BuildMoof(0);
+        moof = BuildMoof(moof.Length + 8);
+        var mdat = Box("mdat", w => w.Bytes(data));
+        return [.. moof, .. mdat];
+    }
+
     /// <summary>Splits Annex B data into NAL units (without start codes).</summary>
     internal static List<byte[]> SplitNals(ReadOnlySpan<byte> data)
     {
@@ -178,6 +282,7 @@ public sealed class Fmp4Muxer
         private readonly MemoryStream _stream = new();
         public void U8(byte value) => _stream.WriteByte(value);
         public void U16(ushort value) { Span<byte> b = stackalloc byte[2]; BinaryPrimitives.WriteUInt16BigEndian(b, value); _stream.Write(b); }
+        public void U24(uint value) { Span<byte> b = stackalloc byte[4]; BinaryPrimitives.WriteUInt32BigEndian(b, value); _stream.Write(b[1..]); }
         public void U32(uint value) { Span<byte> b = stackalloc byte[4]; BinaryPrimitives.WriteUInt32BigEndian(b, value); _stream.Write(b); }
         public void U64(ulong value) { Span<byte> b = stackalloc byte[8]; BinaryPrimitives.WriteUInt64BigEndian(b, value); _stream.Write(b); }
         public void Bytes(ReadOnlySpan<byte> value) => _stream.Write(value);
