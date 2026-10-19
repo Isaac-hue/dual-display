@@ -26,7 +26,6 @@ public sealed class BrowserSink(BrowserViewer viewer) : IReceiverSink, IAudioRec
 
     private bool _audioReady;
     private int _audioSampleRate;
-    private TimeSpan? _audioStart;
 
     public Receiver Receiver => viewer.Receiver;
 
@@ -86,8 +85,12 @@ public sealed class BrowserSink(BrowserViewer viewer) : IReceiverSink, IAudioRec
 
     private void SendAudioFragment(EncodedAudio audio, AdtsFrame header)
     {
-        _audioStart ??= audio.Timestamp;
-        var decodeTime = (long)((audio.Timestamp - _audioStart.Value).TotalSeconds * _audioSampleRate);
+        // Place audio on the SAME media timeline as the video (shared _start), not a separate audio zero.
+        // The audio and video encoders both start at pipeline start, but the sink drops audio until the first
+        // video keyframe, so the first audio frame it forwards is already some way into the stream. Zeroing
+        // audio to that first forwarded frame shifted the whole soundtrack out of sync with the picture (the
+        // lag heard on the iPad). Measuring both tracks from _start keeps sound and picture aligned.
+        var decodeTime = (long)Math.Max(0, (audio.Timestamp - _start!.Value).TotalSeconds * _audioSampleRate);
         var fragment = _muxer.AudioFragment(audio.Data.Span[header.HeaderLength..], decodeTime, AacSamplesPerFrame);
         viewer.TrySendBinary([MessageAudioFragment, .. fragment]);
     }
@@ -104,7 +107,6 @@ public sealed class BrowserSink(BrowserViewer viewer) : IReceiverSink, IAudioRec
         _start = null;
         _last = default;
         _audioReady = false;
-        _audioStart = null;
     }
 
     /// <summary>Sends the codec and init segment the first time, and again if the encoder restarts with new settings.</summary>
