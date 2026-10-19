@@ -22,6 +22,8 @@
   .hint { font-size: 14px; }
   .fs { position: fixed; right: 16px; bottom: 16px; padding: 10px 14px; border: 0; border-radius: 10px; background: rgba(20,24,32,.75); color: #fff; font: inherit; font-size: 14px; cursor: pointer; opacity: 0; transition: opacity .2s; }
   body.show-controls .fs { opacity: 1; }
+  .sound { position: fixed; left: 16px; bottom: 16px; padding: 10px 16px; border: 0; border-radius: 10px; background: var(--accent); color: #fff; font: inherit; font-size: 15px; font-weight: 600; cursor: pointer; display: none; }
+  body.has-audio.muted-audio .sound { display: inline-block; }
 </style>
 </head>
 <body class="connecting">
@@ -38,10 +40,13 @@
 </div>
 <video id="screen" muted autoplay playsinline disablepictureinpicture></video>
 <button class="fs" id="fs" type="button">Full screen</button>
+<button class="sound" id="sound" type="button">🔊 Tap for sound</button>
 <script>
 "use strict";
 // Plays the PC's screen: the PC sends fragmented MP4 over a WebSocket and Media Source Extensions play it.
-// Message layout: text = JSON control message; binary = 1 type byte (0 init segment, 1 fragment) + MP4 bytes.
+// Message layout: text = JSON control message; binary = 1 type byte + MP4 bytes.
+// Type byte: 0 video init, 1 video fragment, 2 audio init, 3 audio fragment. Video and audio each get
+// their own Media Source buffer, so the PC's sound plays alongside the screen when it's being sent.
 const body = document.body;
 const video = document.getElementById("screen");
 const statusText = document.getElementById("status");
@@ -50,8 +55,11 @@ const MediaSourceType = window.ManagedMediaSource || window.MediaSource;
 
 let socket = null;
 let mediaSource = null;
-let sourceBuffer = null;
-let pending = [];
+let soundOn = false; // the viewer has tapped to allow sound; remembered so a quality change doesn't re-mute
+const tracks = {
+  video: { mime: null, buffer: null, pending: [] },
+  audio: { mime: null, buffer: null, pending: [] },
+};
 
 function setState(state, text) {
   body.classList.remove("connecting", "ready", "offline", "starting", "playing");
@@ -84,32 +92,58 @@ function onMessage(event) {
     const msg = JSON.parse(event.data);
     if (msg.type === "start") setState("starting", "Starting…");
     else if (msg.type === "config") startPlayback(msg.mime);
+    else if (msg.type === "audioConfig") addAudio(msg.mime);
     else if (msg.type === "stop") { stopPlayback(); setState("ready", "Ready"); }
     return;
   }
-  pending.push(new Uint8Array(event.data, 1));
-  appendNext();
+  const bytes = new Uint8Array(event.data);
+  const track = bytes[0] === 2 || bytes[0] === 3 ? tracks.audio : tracks.video;
+  track.pending.push(bytes.subarray(1));
+  appendNext(track);
 }
 
+// The video config (re)starts the whole player: a fresh Media Source with a video buffer, and the audio
+// buffer too once the PC announces sound. This also runs on a mid-stream quality change, which cleanly
+// tears the old timeline down instead of trying to splice a brand-new one onto it.
 function startPlayback(mime) {
   stopPlayback();
   if (!MediaSourceType.isTypeSupported(mime)) {
     setState("offline", "This browser can't play H.264 video");
     return;
   }
+  tracks.video.mime = mime;
   mediaSource = new MediaSourceType();
   video.disableRemotePlayback = true; // required for ManagedMediaSource on iPhone and iPad
   video.src = URL.createObjectURL(mediaSource);
   mediaSource.addEventListener("sourceopen", () => {
-    sourceBuffer = mediaSource.addSourceBuffer(mime);
-    sourceBuffer.addEventListener("updateend", appendNext);
-    appendNext();
+    addTrackBuffer(tracks.video);
+    if (tracks.audio.mime) addTrackBuffer(tracks.audio);
   }, { once: true });
 }
 
+function addAudio(mime) {
+  tracks.audio.mime = mime;
+  body.classList.add("has-audio");
+  if (mediaSource && mediaSource.readyState === "open" && !tracks.audio.buffer) addTrackBuffer(tracks.audio);
+  // If sound was already allowed, keep it on through a quality change; otherwise prompt for a tap.
+  if (soundOn) enableSound();
+  else body.classList.add("muted-audio");
+}
+
+function addTrackBuffer(track) {
+  if (!mediaSource || track.buffer || !track.mime || !MediaSourceType.isTypeSupported(track.mime)) return;
+  try {
+    track.buffer = mediaSource.addSourceBuffer(track.mime);
+  } catch (e) {
+    return;
+  }
+  track.buffer.addEventListener("updateend", () => appendNext(track));
+  appendNext(track);
+}
+
 function stopPlayback() {
-  pending = [];
-  sourceBuffer = null;
+  for (const track of [tracks.video, tracks.audio]) { track.pending = []; track.buffer = null; track.mime = null; }
+  body.classList.remove("has-audio", "muted-audio");
   if (mediaSource) {
     video.removeAttribute("src");
     video.load();
@@ -117,33 +151,36 @@ function stopPlayback() {
   }
 }
 
-function appendNext() {
-  if (!sourceBuffer || sourceBuffer.updating || pending.length === 0) return;
+function appendNext(track) {
+  const buffer = track.buffer;
+  if (!buffer || buffer.updating || track.pending.length === 0) return;
   // Init segment first, then fragments in order. If the browser falls far behind, drop fragments:
   // the PC sends a fresh keyframe every second, and the live-edge check below jumps forward.
-  if (pending.length > 90) pending.splice(1, pending.length - 30);
+  if (track.pending.length > 90) track.pending.splice(1, track.pending.length - 30);
   try {
-    sourceBuffer.appendBuffer(pending.shift());
+    buffer.appendBuffer(track.pending.shift());
   } catch (e) {
-    if (e.name === "QuotaExceededError") trimBuffer(0);
+    if (e.name === "QuotaExceededError") trimBuffer(track, 0);
   }
 }
 
 // Stay at the live edge: TVs and browsers like to build up a buffer, which would show up as delay.
 setInterval(() => {
-  if (!sourceBuffer || video.buffered.length === 0) return;
+  if (!tracks.video.buffer || video.buffered.length === 0) return;
   const end = video.buffered.end(video.buffered.length - 1);
   const start = video.buffered.start(video.buffered.length - 1);
   if (end - video.currentTime > 0.5 || video.currentTime < start) video.currentTime = Math.max(start, end - 0.1);
   if (video.paused) video.play().catch(() => {});
   if (video.readyState >= 2 && !body.classList.contains("playing")) setState("playing", "Mirroring");
-  trimBuffer(10);
+  trimBuffer(tracks.video, 10);
+  trimBuffer(tracks.audio, 10);
 }, 250);
 
-function trimBuffer(keepSeconds) {
-  if (!sourceBuffer || sourceBuffer.updating || video.buffered.length === 0) return;
+function trimBuffer(track, keepSeconds) {
+  const buffer = track.buffer;
+  if (!buffer || buffer.updating || buffer.buffered.length === 0) return;
   const cutoff = video.currentTime - keepSeconds;
-  if (cutoff - video.buffered.start(0) > 5) sourceBuffer.remove(0, cutoff);
+  if (cutoff - buffer.buffered.start(0) > 5) buffer.remove(0, cutoff);
 }
 
 function goFullScreen() {
@@ -151,8 +188,18 @@ function goFullScreen() {
   if (document.fullscreenElement || document.webkitFullscreenElement) return;
   (el.requestFullscreen || el.webkitRequestFullscreen)?.call(el);
 }
-document.addEventListener("click", goFullScreen);
+
+// Browsers block sound until the viewer interacts with the page, so the screen starts muted and a tap
+// turns the sound on. Any click does it; the pill is just a visible prompt.
+function enableSound() {
+  if (!body.classList.contains("has-audio")) return;
+  soundOn = true;
+  video.muted = false;
+  video.play().then(() => { if (!video.muted) body.classList.remove("muted-audio"); }).catch(() => {});
+}
+document.addEventListener("click", () => { goFullScreen(); enableSound(); });
 document.getElementById("fs").addEventListener("click", goFullScreen);
+document.getElementById("sound").addEventListener("click", (e) => { e.stopPropagation(); enableSound(); });
 
 // Hide the cursor and the full-screen button while nobody is moving the mouse.
 let idleTimer = 0;

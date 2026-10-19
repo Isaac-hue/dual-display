@@ -47,7 +47,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly MirrorEngine _engine;
     private string? _ffmpeg, _codec;
     private bool _searching, _isMirroring;
-    private string _notice = "", _encoderText = "Checking the video encoder…", _viewerUrl = "";
+    private string _notice = "", _encoderText = "Checking the video encoder…", _viewerUrl = "", _nearbyAppleDevices = "";
     private ImageSource? _qrCode;
     private WriteableBitmap? _preview;
     private DateTime _lastPreview;
@@ -107,13 +107,17 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public string Notice { get => _notice; private set => SetField(ref _notice, value); }
     public string EncoderText { get => _encoderText; private set => SetField(ref _encoderText, value); }
     public string ViewerUrl { get => _viewerUrl; private set => SetField(ref _viewerUrl, value); }
+
+    /// <summary>Apple devices (Macs, Apple TVs) found nearby that can't receive a cast directly, so they use the browser link.</summary>
+    public string NearbyAppleDevices { get => _nearbyAppleDevices; private set { if (SetField(ref _nearbyAppleDevices, value)) OnPropertyChanged(nameof(HasNearbyAppleDevices)); } }
+    public bool HasNearbyAppleDevices => _nearbyAppleDevices.Length > 0;
     public ImageSource? QrCode { get => _qrCode; private set => SetField(ref _qrCode, value); }
     public ImageSource? Preview => _preview;
 
     public DisplayOption? SelectedDisplay { get => _selectedDisplay; set { if (SetField(ref _selectedDisplay, value)) ApplyLiveSettingChange("screen"); } }
     public QualityOption SelectedQuality { get => _selectedQuality; set { if (SetField(ref _selectedQuality, value)) ApplyLiveSettingChange("quality"); } }
 
-    /// <summary>Whether to also send this PC's sound to the TVs (Chromecast and DLNA; browser viewers stay video-only for now).</summary>
+    /// <summary>Whether to also send this PC's sound to the screens (Chromecast, DLNA TVs and browser viewers).</summary>
     public bool AudioEnabled { get => _audioEnabled; set { if (SetField(ref _audioEnabled, value)) ApplyAudioChange(); } }
 
     private void ApplyAudioChange()
@@ -216,8 +220,22 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             await Task.WhenAll(dlna, named).ContinueWith(_ => { });
 
             if (named.IsCompletedSuccessfully)
+            {
                 lock (_deviceNames)
                     foreach (var device in named.Result) _deviceNames[device.Address] = device.Name;
+
+                // Macs, Apple TVs and the like advertise AirPlay but can't be sent a cast (Apple blocks it), so
+                // point the user at the browser link for them instead of silently leaving them out of the list.
+                var apple = named.Result
+                    .Where(d => d.Protocol == ReceiverProtocol.AirPlay)
+                    .Select(d => d.Name.Replace(".local.", "", StringComparison.OrdinalIgnoreCase).TrimEnd('.'))
+                    .Where(name => !string.IsNullOrWhiteSpace(name))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                NearbyAppleDevices = apple.Count == 0
+                    ? ""
+                    : $"Found nearby: {string.Join(", ", apple)}. Apple devices can't receive a cast directly — open the address above in a browser on them to mirror there.";
+            }
 
             var tvs = (dlna.IsCompletedSuccessfully ? dlna.Result : [])
                 .Concat(named.IsCompletedSuccessfully ? named.Result.Where(d => d.Protocol == ReceiverProtocol.GoogleCast) : [])
