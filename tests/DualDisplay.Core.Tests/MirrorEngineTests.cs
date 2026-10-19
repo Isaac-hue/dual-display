@@ -39,7 +39,58 @@ public class MirrorEngineTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
+    /// <summary>A capture that emits frames on demand, each filled with a single marker byte so the test can see which reached the encoder.</summary>
+    internal sealed class PixelCapture : IScreenCapture
+    {
+        public event Action<CapturedFrame>? FrameArrived;
+        public void Start() { }
+        public void Stop() { }
+        public void Dispose() { }
+        public void Emit(byte fill, int width = 4, int height = 4)
+        {
+            var pixels = new byte[width * height * 4];
+            Array.Fill(pixels, fill);
+            FrameArrived?.Invoke(new CapturedFrame(width, height, TimeSpan.Zero, 0, pixels));
+        }
+    }
+
+    /// <summary>Records the marker byte of every frame handed to the encoder.</summary>
+    private sealed class RecordingEncoder : IVideoEncoder
+    {
+        public List<byte> Fills { get; } = [];
+        public event Action<EncodedPacket>? PacketReady;
+        public void Submit(CapturedFrame frame)
+        {
+            Fills.Add(frame.Pixels.IsEmpty ? (byte)0 : frame.Pixels.Span[0]);
+            PacketReady?.Invoke(new EncodedPacket(ReadOnlyMemory<byte>.Empty, frame.Timestamp, true));
+        }
+        public void RequestKeyFrame() { }
+        public void Dispose() { }
+    }
+
     private static Receiver Tv(string id) => new(id, id, ReceiverProtocol.Dlna, IPAddress.Loopback, 80);
+
+    [Fact]
+    public async Task OutputModeChangesWhatTheEncoderReceives()
+    {
+        var capture = new PixelCapture();
+        var encoder = new RecordingEncoder();
+        await using var engine = new MirrorEngine(() => capture, () => encoder);
+        await engine.AddAsync(new CountingSink(Tv("tv")));
+
+        capture.Emit(10);                       // live → the live frame
+        engine.Freeze();
+        capture.Emit(20);                       // frozen → the held frame (10), not the new one
+        engine.ShowStatic(Filled(99), 4, 4);
+        capture.Emit(30);                       // black → the static image (99)
+        engine.GoLive();
+        capture.Emit(40);                       // live again → the live frame
+
+        Assert.Equal(new byte[] { 10, 10, 99, 40 }, encoder.Fills.ToArray());
+        Assert.Equal(OutputMode.Live, engine.Output);
+    }
+
+    private static byte[] Filled(byte value) { var b = new byte[4 * 4 * 4]; Array.Fill(b, value); return b; }
 
     [Fact]
     public async Task RestartTellsEachSinkTheStreamReset()

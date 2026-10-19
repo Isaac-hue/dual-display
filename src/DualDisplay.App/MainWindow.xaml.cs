@@ -38,6 +38,18 @@ public partial class MainWindow : Window
         Activate();
     }
 
+    /// <summary>Lets the user pick a logo image to show on the black screen.</summary>
+    private void ChooseLogo_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is not MainViewModel viewModel) return;
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Choose a logo image",
+            Filter = "Images|*.png;*.jpg;*.jpeg;*.bmp;*.gif|All files|*.*",
+        };
+        if (dialog.ShowDialog(this) == true) viewModel.ChooseLogo(dialog.FileName);
+    }
+
     private void UseDarkTitleBar()
     {
         const int DwmwaUseImmersiveDarkMode = 20;

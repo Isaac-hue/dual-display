@@ -5,7 +5,7 @@ using DualDisplay.Core.Receivers;
 
 namespace DualDisplay.App;
 
-public enum ReceiverState { Ready, Connecting, Mirroring, Failed }
+public enum ReceiverState { Ready, Connecting, Mirroring, Reconnecting, Failed }
 
 /// <summary>One screen in the sidebar: a DLNA TV or Chromecast found on the network, or a browser that opened the viewer page.</summary>
 public sealed class ReceiverItem : ObservableObject
@@ -61,7 +61,7 @@ public sealed class ReceiverItem : ObservableObject
         }
     }
 
-    public bool IsActive => _state is ReceiverState.Connecting or ReceiverState.Mirroring;
+    public bool IsActive => _state is ReceiverState.Connecting or ReceiverState.Mirroring or ReceiverState.Reconnecting;
 
     public bool IsMirroring => _state == ReceiverState.Mirroring;
 
@@ -69,6 +69,7 @@ public sealed class ReceiverItem : ObservableObject
     {
         ReceiverState.Connecting => "Connecting…",
         ReceiverState.Mirroring => "Mirroring",
+        ReceiverState.Reconnecting => _error is null ? "Reconnecting…" : $"Reconnecting… ({_error})",
         ReceiverState.Failed => _error ?? "Couldn't connect",
         _ => Receiver.Protocol switch
         {
@@ -82,15 +83,24 @@ public sealed class ReceiverItem : ObservableObject
     {
         ReceiverState.Connecting => BusyBrush,
         ReceiverState.Mirroring => LiveBrush,
+        ReceiverState.Reconnecting => BusyBrush,
         ReceiverState.Failed => FailedBrush,
         _ => ReadyBrush,
     };
 
     public void SetConnecting() => State = ReceiverState.Connecting;
 
-    public void SetMirroring() => State = ReceiverState.Mirroring;
+    public void SetMirroring() { _error = null; State = ReceiverState.Mirroring; }
 
-    public void SetReady() => State = ReceiverState.Ready;
+    /// <param name="detail">Optional short reason shown after "Reconnecting…", e.g. the error that triggered it.</param>
+    public void SetReconnecting(string? detail = null)
+    {
+        _error = detail;
+        State = ReceiverState.Reconnecting;
+        OnPropertyChanged(nameof(StatusText));
+    }
+
+    public void SetReady() { _error = null; State = ReceiverState.Ready; }
 
     public void SetFailed(string message)
     {

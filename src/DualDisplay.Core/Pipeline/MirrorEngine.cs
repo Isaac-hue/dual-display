@@ -26,6 +26,11 @@ public sealed class MirrorEngine : IAsyncDisposable
     private IAudioEncoder? _audioEncoder;
     private long _framesCaptured;
 
+    private volatile OutputMode _output = OutputMode.Live;
+    private byte[]? _held;            // a copy of the last live frame, held while frozen
+    private int _heldWidth, _heldHeight;
+    private volatile StaticImage? _static; // the black/logo image shown in Black mode
+
     public MirrorEngine(Func<IScreenCapture> captureFactory, Func<IVideoEncoder> encoderFactory,
         Func<IAudioCapture>? audioCaptureFactory = null, Func<IAudioEncoder>? audioEncoderFactory = null)
     {
@@ -44,6 +49,27 @@ public sealed class MirrorEngine : IAsyncDisposable
     /// and call <see cref="RestartAsync"/> to apply it while mirroring. Has no effect without audio factories.
     /// </summary>
     public bool AudioEnabled { get; set; }
+
+    /// <summary>
+    /// What the receivers are shown: the live screen, a frozen copy of the last frame (so the operator can work
+    /// on the PC without it appearing on the TVs), or a static black/logo screen. The capture keeps running and
+    /// the stream keeps flowing in every mode, so switching is instant and no receiver has to reconnect.
+    /// Sound is only sent in <see cref="OutputMode.Live"/>.
+    /// </summary>
+    public OutputMode Output => _output;
+
+    /// <summary>Shows the live screen again.</summary>
+    public void GoLive() => _output = OutputMode.Live;
+
+    /// <summary>Holds the last frame on every receiver (also used for pause). The next live frame is captured for it.</summary>
+    public void Freeze() => _output = OutputMode.Frozen;
+
+    /// <summary>Shows a fixed image (a solid colour, optionally with a logo) on every receiver, sized to the capture.</summary>
+    public void ShowStatic(byte[] bgra, int width, int height)
+    {
+        _static = new StaticImage(bgra, width, height);
+        _output = OutputMode.Black;
+    }
 
     public IReadOnlyList<IReceiverSink> Sinks { get { lock (_queuesLock) return _queues.Select(q => q.Sink).ToList(); } }
 
@@ -185,8 +211,48 @@ public sealed class MirrorEngine : IAsyncDisposable
     private void OnFrame(CapturedFrame frame)
     {
         Interlocked.Increment(ref _framesCaptured);
-        FrameCaptured?.Invoke(frame);
-        _encoder?.Submit(frame);
+        var shown = EffectiveFrame(frame);
+        FrameCaptured?.Invoke(shown);
+        _encoder?.Submit(shown);
+    }
+
+    /// <summary>
+    /// Maps the captured frame to what receivers should see for the current <see cref="Output"/> mode. The result
+    /// always matches the capture's resolution (so the encoder, which is locked to it, accepts it); if a held or
+    /// static image doesn't match yet, the live frame is shown until it does.
+    /// </summary>
+    private CapturedFrame EffectiveFrame(CapturedFrame live)
+    {
+        switch (_output)
+        {
+            case OutputMode.Frozen:
+                if (_held is not null && _heldWidth == live.Width && _heldHeight == live.Height)
+                    return new CapturedFrame(_heldWidth, _heldHeight, live.Timestamp, 0, _held);
+                HoldLiveFrame(live); // froze before a frame was held, or resolution changed: grab this one
+                return live;
+            case OutputMode.Black when _static is { } image && image.Width == live.Width && image.Height == live.Height:
+                return new CapturedFrame(image.Width, image.Height, live.Timestamp, 0, image.Pixels);
+            case OutputMode.Black:
+                return live; // no matching static image yet (e.g. resolution changed): stay live until one is set
+            default:
+                HoldLiveFrame(live);
+                return live;
+        }
+    }
+
+    /// <summary>Keeps a copy of the latest live frame so a later Freeze can hold exactly what was on screen.</summary>
+    private void HoldLiveFrame(CapturedFrame live)
+    {
+        if (live.Pixels.IsEmpty) return;
+        if (_held is null || _held.Length != live.Pixels.Length)
+        {
+            _held = new byte[live.Pixels.Length];
+            _heldWidth = live.Width;
+            _heldHeight = live.Height;
+        }
+        live.Pixels.Span.CopyTo(_held);
+        _heldWidth = live.Width;
+        _heldHeight = live.Height;
     }
 
     private void OnAudioFrame(AudioFrame frame) => _audioEncoder?.Submit(frame);
@@ -217,6 +283,8 @@ public sealed class MirrorEngine : IAsyncDisposable
 
     private void OnAudioPacket(EncodedAudio audio)
     {
+        if (_output != OutputMode.Live) return; // a frozen or black screen is silent, not accompanied by live room sound
+
         List<SinkQueue> queues;
         lock (_queuesLock) queues = _queues;
 
@@ -274,6 +342,9 @@ public sealed class MirrorEngine : IAsyncDisposable
     /// <summary>One item in a receiver's queue: either a video packet or an audio frame.</summary>
     private readonly record struct StreamUnit(EncodedPacket? Video, EncodedAudio? Audio);
 
+    /// <summary>A fixed BGRA image shown on the receivers in <see cref="OutputMode.Black"/>.</summary>
+    private sealed record StaticImage(byte[] Pixels, int Width, int Height);
+
     private sealed class SinkQueue(IReceiverSink sink)
     {
         private readonly CancellationTokenSource _cts = new();
@@ -301,3 +372,6 @@ public sealed class MirrorEngine : IAsyncDisposable
 }
 
 public readonly record struct SinkStats(string ReceiverName, long PacketsSent, long PacketsDropped);
+
+/// <summary>What the receivers are shown: the live screen, a frozen last frame, or a static black/logo image.</summary>
+public enum OutputMode { Live, Frozen, Black }
