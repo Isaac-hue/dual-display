@@ -207,11 +207,16 @@
                     </StackPanel>
 
                     <StackPanel Grid.Column="1" Margin="0,0,14,0">
-                        <TextBlock Text="SCREEN TO SHARE" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
-                        <ComboBox ItemsSource="{Binding Displays}" SelectedItem="{Binding SelectedDisplay}">
+                        <DockPanel Margin="0,0,0,6">
+                            <Button DockPanel.Dock="Right" Content="&#xE72C;" ToolTip="Rescan for open windows" Command="{Binding RescanTargetsCommand}"
+                                    Style="{StaticResource IconButton}" Margin="6,-4,0,-4" />
+                            <TextBlock Text="WHAT TO SHARE" Style="{StaticResource SectionLabel}" VerticalAlignment="Center" />
+                        </DockPanel>
+                        <ComboBox ItemsSource="{Binding ShareTargets}" SelectedItem="{Binding SelectedTarget}"
+                                  ToolTip="Share a whole screen, or just one app window (so only that window shows on the TVs).">
                             <ComboBox.ItemTemplate>
                                 <DataTemplate>
-                                    <TextBlock Text="{Binding Label}" Foreground="{StaticResource TextBrush}" />
+                                    <TextBlock Text="{Binding Label}" Foreground="{StaticResource TextBrush}" TextTrimming="CharacterEllipsis" />
                                 </DataTemplate>
                             </ComboBox.ItemTemplate>
                         </ComboBox>
