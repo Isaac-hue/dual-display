@@ -66,7 +66,9 @@ public sealed class FfmpegEncoder : IVideoEncoder
             "-f", "rawvideo", "-pix_fmt", "bgra", "-s", $"{width}x{height}", "-framerate", $"{frameRate}", "-i", "pipe:0",
             "-an", "-vf", "format=nv12",
             "-c:v", codec,
-            "-g", $"{frameRate}", "-bf", "0",
+            // A keyframe twice a second (not once) halves how far behind the live edge the TVs sit, so switching
+            // slides/scriptures and starting a stream show up about twice as fast. HLS segments split on keyframes.
+            "-g", $"{Math.Max(1, frameRate / 2)}", "-bf", "0",
             // A full-second rate-control buffer (rather than half) lets detailed/complex frames spend more bits,
             // which keeps text and fine screen detail sharp instead of smearing under the bitrate cap.
             "-b:v", $"{bitrateKbps}k", "-maxrate", $"{bitrateKbps}k", "-bufsize", $"{bitrateKbps}k",

@@ -41,15 +41,17 @@ public static class StaticFrame
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
         try
         {
+            // Decode from the file's bytes rather than letting WPF resolve the path as a URI: that avoids failures
+            // on paths with spaces, '#' or non-ASCII characters, and doesn't keep the file open.
             var image = new BitmapImage();
             image.BeginInit();
             image.CacheOption = BitmapCacheOption.OnLoad;
-            image.UriSource = new Uri(path);
+            image.StreamSource = new MemoryStream(File.ReadAllBytes(path));
             image.EndInit();
             image.Freeze();
             return image;
         }
-        catch (Exception ex) when (ex is IOException or NotSupportedException or UriFormatException or ArgumentException)
+        catch (Exception ex) when (ex is IOException or NotSupportedException or UriFormatException or ArgumentException or UnauthorizedAccessException)
         {
             return null; // an unreadable image just means a plain black screen
         }

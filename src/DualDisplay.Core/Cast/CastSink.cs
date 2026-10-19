@@ -15,8 +15,9 @@ public sealed class CastSink : IReceiverSink, IAudioReceiverSink
     /// <summary>Google's Default Media Receiver, which every Cast device has.</summary>
     internal const string DefaultMediaReceiverAppId = "CC1AD845";
 
-    /// <summary>Segments to have ready before telling the device to play, so it doesn't start on an empty playlist.</summary>
-    internal const int SegmentsBeforeLoad = 3;
+    /// <summary>Segments to have ready before telling the device to play, so it doesn't start on an empty playlist.
+    /// Two half-second segments is enough to start cleanly while keeping the initial delay short.</summary>
+    internal const int SegmentsBeforeLoad = 2;
 
     private static readonly TimeSpan ReplyTimeout = TimeSpan.FromSeconds(15);
 

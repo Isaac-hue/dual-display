@@ -51,7 +51,8 @@ public class VideoTests
 
         Assert.Equal(45, packets.Count);
         Assert.True(packets[0].IsKeyFrame);
-        Assert.True(packets[30].IsKeyFrame); // one-second keyframe interval
+        Assert.True(packets[15].IsKeyFrame); // half-second keyframe interval (keyframe twice a second at 30 fps)
+        Assert.True(packets[30].IsKeyFrame);
         Assert.False(packets[1].IsKeyFrame);
     }
 

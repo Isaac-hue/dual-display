@@ -6,7 +6,6 @@ namespace DualDisplay.App;
 public sealed class TrayIcon : IDisposable
 {
     private readonly Forms.NotifyIcon _icon;
-    private bool _hintShown;
 
     public TrayIcon(Action open, Action stopMirroring, Action quit)
     {
@@ -24,15 +23,6 @@ public sealed class TrayIcon : IDisposable
             Visible = true,
         };
         _icon.DoubleClick += (_, _) => open();
-    }
-
-    /// <summary>Tells the user once where the app went after they close the window.</summary>
-    public void ShowStillRunningHint()
-    {
-        if (_hintShown) return;
-        _hintShown = true;
-        _icon.ShowBalloonTip(4000, "Dual Display is still running",
-            "Mirroring continues in the background. Open or quit it from this icon.", Forms.ToolTipIcon.None);
     }
 
     public void Dispose()

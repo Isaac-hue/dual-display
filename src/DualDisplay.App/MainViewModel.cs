@@ -275,7 +275,13 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         _settings.LogoPath = path;
         _settings.Save();
-        if (_engine.Output == OutputMode.Black) ShowBlackScreen();
+        // Rebuild the black screen live if it's already showing; otherwise confirm so it's clear the logo was set
+        // and where it appears (it only shows on the black screen, not over the live picture).
+        var showing = _engine.Output == OutputMode.Black;
+        if (showing) ShowBlackScreen();
+        Notice = string.IsNullOrWhiteSpace(path)
+            ? ""
+            : showing ? "Logo updated on the black screen." : "Logo set. Tap \"Black screen\" to show it on the TVs.";
     }
 
     private void OnOutputChanged()

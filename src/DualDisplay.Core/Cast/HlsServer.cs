@@ -23,10 +23,11 @@ public sealed class HlsServer : IAsyncDisposable
     private const int KeptSegments = 10;
 
     /// <summary>
-    /// Encoders add keyframes on scene cuts as well as once a second; a segment only ends at a keyframe
-    /// at least this long after it started, so the playlist doesn't fill up with tiny segments.
+    /// Encoders add keyframes on scene cuts as well as twice a second; a segment only ends at a keyframe
+    /// at least this long after it started, so the playlist doesn't fill up with tiny segments. Kept to about
+    /// half a second (matching the keyframe interval) so the TVs sit close to the live edge for near-live switching.
     /// </summary>
-    private static readonly TimeSpan MinSegmentDuration = TimeSpan.FromSeconds(0.9);
+    private static readonly TimeSpan MinSegmentDuration = TimeSpan.FromSeconds(0.45);
 
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _cts = new();
