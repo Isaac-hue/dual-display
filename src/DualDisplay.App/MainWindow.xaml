@@ -52,6 +52,12 @@
                     </Grid>
                 </Border>
 
+                <Button DockPanel.Dock="Top" Content="&#xE768;  Start service" Command="{Binding StartServiceCommand}"
+                        Style="{StaticResource PrimaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
+                        Padding="0,11" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,16"
+                        ToolTip="Reconnect the screens you used last time and go live in one tap."
+                        Visibility="{Binding CanStartService, Converter={StaticResource Visible}}" />
+
                 <Grid DockPanel.Dock="Top" Margin="2,0,0,8">
                     <TextBlock Text="SCREENS" Style="{StaticResource SectionLabel}" VerticalAlignment="Center" />
                     <Button Content="&#xE72C;" ToolTip="Search for screens again" Command="{Binding RefreshCommand}"
@@ -116,6 +122,61 @@
                 <TextBlock Text="{Binding Headline}" FontSize="24" FontWeight="SemiBold" />
                 <TextBlock Text="{Binding Subhead}" FontSize="13" Foreground="{StaticResource MutedBrush}" Margin="0,4,0,0" TextWrapping="Wrap" />
             </StackPanel>
+
+            <!-- Live controls: hold the picture, show a logo, keep the screen awake -->
+            <Border DockPanel.Dock="Top" Background="{StaticResource CardBrush}" CornerRadius="12" Padding="14,10" Margin="0,16,0,0"
+                    Visibility="{Binding IsMirroring, Converter={StaticResource Visible}}">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Orientation="Horizontal">
+                        <Button Command="{Binding GoLiveCommand}" Style="{StaticResource BaseButton}" Margin="0,0,8,0" Padding="12,6" FontSize="12"
+                                Content="Go live" ToolTip="Show the live screen again." />
+                        <Button Command="{Binding FreezeCommand}" Margin="0,0,8,0" Padding="12,6" FontSize="12"
+                                ToolTip="Hold the current frame on the screens while you switch apps.">
+                            <Button.Style>
+                                <Style TargetType="Button" BasedOn="{StaticResource BaseButton}">
+                                    <Setter Property="Content" Value="Freeze" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsFrozen}" Value="True">
+                                            <Setter Property="Content" Value="Frozen" />
+                                            <Setter Property="Background" Value="{StaticResource AccentBrush}" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Button.Style>
+                        </Button>
+                        <Button Command="{Binding BlackScreenCommand}" Margin="0,0,8,0" Padding="12,6" FontSize="12"
+                                ToolTip="Show a black screen (with your logo if chosen) on the screens, without stopping.">
+                            <Button.Style>
+                                <Style TargetType="Button" BasedOn="{StaticResource BaseButton}">
+                                    <Setter Property="Content" Value="Black screen" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsBlackScreen}" Value="True">
+                                            <Setter Property="Content" Value="Black on" />
+                                            <Setter Property="Background" Value="{StaticResource AccentBrush}" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Button.Style>
+                        </Button>
+                        <Button Content="Choose logo…" Click="ChooseLogo_Click" Style="{StaticResource BaseButton}" Padding="12,6" FontSize="12"
+                                ToolTip="Pick an image to show centred on the black screen." />
+                    </StackPanel>
+
+                    <TextBlock Grid.Column="1" Text="{Binding OutputStatus}" VerticalAlignment="Center" HorizontalAlignment="Center"
+                               Foreground="{StaticResource MutedBrush}" FontSize="12" TextTrimming="CharacterEllipsis" Margin="12,0" />
+
+                    <CheckBox Grid.Column="2" Style="{StaticResource ToggleSwitch}" IsChecked="{Binding LockMode}" VerticalAlignment="Center"
+                              ToolTip="Keep the PC and screen awake during the service. Turn on Windows Do Not Disturb (Focus Assist) to stop pop-ups showing on the screens.">
+                        <TextBlock Text="Lock mode" FontSize="12" />
+                    </CheckBox>
+                </Grid>
+            </Border>
 
             <!-- Footer -->
             <Grid DockPanel.Dock="Bottom" Margin="0,14,0,0">

@@ -30,6 +30,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private static readonly TimeSpan DiscoveryWindow = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan AutoDiscoverGap = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan PreviewInterval = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan ReconnectFirstDelay = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ReconnectMaxDelay = TimeSpan.FromSeconds(15);
 
     /// <summary>A TV must be missing from this many scans in a row before it's dropped, so one missed scan doesn't make it flicker.</summary>
     private const int MissesBeforeDrop = 4;
@@ -40,6 +42,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly MdnsDiscovery _mdns = new();
     private readonly Dictionary<IPAddress, string> _deviceNames = [];
     private readonly Dictionary<string, int> _missCounts = [];
+    private readonly Dictionary<string, Receiver> _latestReceivers = [];
+    private readonly Dictionary<ReceiverItem, CancellationTokenSource> _reconnects = [];
     private readonly RememberedReceivers _remembered = new();
     private readonly CancellationTokenSource _discoveryCts = new();
     private Task? _discoveryLoop;
@@ -73,6 +77,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
         RefreshCommand = new RelayCommand(RefreshAsync, () => !_searching);
         CopyUrlCommand = new RelayCommand(() => Clipboard.SetText(ViewerUrl));
+        FreezeCommand = new RelayCommand(ToggleFreeze, () => IsMirroring);
+        BlackScreenCommand = new RelayCommand(ToggleBlackScreen, () => IsMirroring);
+        GoLiveCommand = new RelayCommand(GoLive, () => IsMirroring && _engine.Output != OutputMode.Live);
+        StartServiceCommand = new RelayCommand(StartServiceAsync, () => CanStartService);
     }
 
     public ObservableCollection<ReceiverItem> Receivers { get; } = [];
@@ -80,6 +88,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public IReadOnlyList<QualityOption> Qualities { get; }
     public RelayCommand RefreshCommand { get; }
     public RelayCommand CopyUrlCommand { get; }
+    public RelayCommand FreezeCommand { get; }
+    public RelayCommand BlackScreenCommand { get; }
+    public RelayCommand GoLiveCommand { get; }
+    public RelayCommand StartServiceCommand { get; }
 
     public bool HasReceivers => Receivers.Count > 0;
 
@@ -167,6 +179,96 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         });
     }
 
+    // ---- Live output controls: freeze, black/logo screen, lock mode, one-tap Start Service (Batch 1) ----
+
+    private readonly AppSettings _settings = new();
+    private bool _lockMode;
+
+    public bool IsFrozen => _engine.Output == OutputMode.Frozen;
+    public bool IsBlackScreen => _engine.Output == OutputMode.Black;
+
+    public string OutputStatus => _engine.Output switch
+    {
+        OutputMode.Frozen => "Output is frozen — the TVs are holding the last frame.",
+        OutputMode.Black => "Showing the black/logo screen on the TVs.",
+        _ => "",
+    };
+
+    /// <summary>Keeps the screen from sleeping during a service, and reminds the user how to silence Windows pop-ups.</summary>
+    public bool LockMode { get => _lockMode; set { if (SetField(ref _lockMode, value)) ApplyLockMode(); } }
+
+    public bool CanStartService => !_searching &&
+        Receivers.Any(r => r.Viewer is null && _remembered.Contains(r.Receiver.Id) && r.State == ReceiverState.Ready);
+
+    private void ToggleFreeze()
+    {
+        if (_engine.Output == OutputMode.Frozen) _engine.GoLive(); else _engine.Freeze();
+        OnOutputChanged();
+    }
+
+    private void ToggleBlackScreen()
+    {
+        if (_engine.Output == OutputMode.Black) { _engine.GoLive(); OnOutputChanged(); return; }
+        ShowBlackScreen();
+    }
+
+    private void ShowBlackScreen()
+    {
+        var width = SelectedDisplay?.Info.Width ?? 1920;
+        var height = SelectedDisplay?.Info.Height ?? 1080;
+        _engine.ShowStatic(StaticFrame.Build(width, height, _settings.LogoPath), width, height);
+        OnOutputChanged();
+    }
+
+    private void GoLive()
+    {
+        _engine.GoLive();
+        OnOutputChanged();
+    }
+
+    /// <summary>Lets the user pick a logo PNG shown centred on the black screen; applied immediately if it's showing.</summary>
+    public void ChooseLogo(string? path)
+    {
+        _settings.LogoPath = path;
+        _settings.Save();
+        if (_engine.Output == OutputMode.Black) ShowBlackScreen();
+    }
+
+    private void OnOutputChanged()
+    {
+        OnPropertyChanged(nameof(IsFrozen));
+        OnPropertyChanged(nameof(IsBlackScreen));
+        OnPropertyChanged(nameof(OutputStatus));
+        GoLiveCommand.RaiseCanExecuteChanged();
+    }
+
+    private void ApplyLockMode()
+    {
+        DisplayAwake.KeepAwake(_lockMode);
+        Notice = _lockMode
+            ? "Lock mode on: the screen won't sleep during the service. Windows doesn't let an app hide other apps' pop-ups, so turn on Do Not Disturb (Focus Assist) in Windows to silence notifications."
+            : "";
+    }
+
+    /// <summary>One click to bring the saved church TVs live, rather than connecting each by hand.</summary>
+    private async Task StartServiceAsync()
+    {
+        var targets = Receivers
+            .Where(r => r.Viewer is null && _remembered.Contains(r.Receiver.Id) && r.State == ReceiverState.Ready)
+            .ToList();
+        if (targets.Count == 0)
+        {
+            Notice = "Your saved screens aren't on the network yet. They'll connect on their own as soon as they appear.";
+            return;
+        }
+        foreach (var item in targets)
+        {
+            if (Receivers.Count(r => r.IsActive) >= MaxScreens) break;
+            await ConnectAsync(item);
+        }
+        OnReceiversChanged();
+    }
+
     public async Task InitializeAsync()
     {
         _host.Start();
@@ -240,6 +342,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             var tvs = (dlna.IsCompletedSuccessfully ? dlna.Result : [])
                 .Concat(named.IsCompletedSuccessfully ? named.Result.Where(d => d.Protocol == ReceiverProtocol.GoogleCast) : [])
                 .ToList();
+            foreach (var tv in tvs) _latestReceivers[tv.Id] = tv; // keep the freshest address for auto-reconnect
             foreach (var tv in tvs.Where(tv => Receivers.All(r => r.Receiver.Id != tv.Id)))
                 Receivers.Add(new ReceiverItem(tv, null, ToggleAsync));
 
@@ -274,6 +377,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         _searching = value;
         RefreshCommand.RaiseCanExecuteChanged();
+        StartServiceCommand.RaiseCanExecuteChanged();
+        OnPropertyChanged(nameof(CanStartService));
         OnPropertyChanged(nameof(EmptyText));
     }
 
@@ -332,9 +437,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
         item.SetConnecting();
         OnReceiversChanged();
-        IReceiverSink sink = item.Viewer is { } viewer ? new BrowserSink(viewer)
-            : item.Receiver.Protocol == ReceiverProtocol.GoogleCast ? new CastSink(item.Receiver, AudioEnabled)
-            : new DlnaSink(item.Receiver, _http, AudioEnabled);
+        var sink = BuildSink(item, item.Receiver);
         try
         {
             await Task.Run(() => _engine.AddAsync(sink));
@@ -349,8 +452,72 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
+    private IReceiverSink BuildSink(ReceiverItem item, Receiver receiver) =>
+        item.Viewer is { } viewer ? new BrowserSink(viewer)
+        : receiver.Protocol == ReceiverProtocol.GoogleCast ? new CastSink(receiver, AudioEnabled)
+        : new DlnaSink(receiver, _http, AudioEnabled);
+
+    /// <summary>
+    /// A TV dropped off the network mid-service: keep retrying quietly (with backoff) on its latest known address
+    /// so it comes back on its own when it reappears, instead of the operator having to notice and reconnect.
+    /// Browser viewers aren't retried here — the viewer page reconnects itself.
+    /// </summary>
+    private void StartReconnect(ReceiverItem item, string reason)
+    {
+        if (item.Viewer is not null || _reconnects.ContainsKey(item)) return;
+        var cts = new CancellationTokenSource();
+        _reconnects[item] = cts;
+        item.SetReconnecting(reason);
+        OnReceiversChanged();
+        _ = ReconnectLoopAsync(item, cts.Token);
+    }
+
+    private async Task ReconnectLoopAsync(ReceiverItem item, CancellationToken cancellationToken)
+    {
+        var delay = ReconnectFirstDelay;
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(true);
+                delay = TimeSpan.FromSeconds(Math.Min(ReconnectMaxDelay.TotalSeconds, delay.TotalSeconds * 2));
+
+                if (_ffmpeg is null || _codec is null) continue;
+                if (Receivers.Count(r => r.IsActive && r != item) >= MaxScreens) continue; // another screen took the slot; wait
+
+                var receiver = _latestReceivers.GetValueOrDefault(item.Receiver.Id) ?? item.Receiver;
+                var sink = BuildSink(item, receiver);
+                try
+                {
+                    await Task.Run(() => _engine.AddAsync(sink), cancellationToken);
+                    item.Sink = sink;
+                    item.SetMirroring();
+                    OnReceiversChanged();
+                    return;
+                }
+                catch (Exception) when (!cancellationToken.IsCancellationRequested)
+                {
+                    await sink.DisposeAsync(); // still down; wait and try again
+                }
+            }
+        }
+        catch (OperationCanceledException) { /* user disconnected or app closing */ }
+        finally
+        {
+            _reconnects.Remove(item);
+        }
+    }
+
+    private void CancelReconnect(ReceiverItem item)
+    {
+        if (!_reconnects.Remove(item, out var cts)) return;
+        cts.Cancel();
+        cts.Dispose();
+    }
+
     private async Task DisconnectAsync(ReceiverItem item)
     {
+        CancelReconnect(item); // a deliberate disconnect ends any auto-reconnect in progress
         if (item.Sink is { } sink)
         {
             item.Sink = null;
@@ -370,18 +537,34 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         var item = Receivers.FirstOrDefault(r => r.Sink == sink);
         if (item is null) return;
         item.Sink = null;
-        item.SetFailed(FriendlyError(item, ex));
-        OnReceiversChanged();
+
+        // A TV that dropped mid-stream gets retried automatically; a closed browser page stays as a failure.
+        if (item.Viewer is null)
+        {
+            StartReconnect(item, FriendlyError(item, ex));
+        }
+        else
+        {
+            item.SetFailed(FriendlyError(item, ex));
+            OnReceiversChanged();
+        }
     }
 
     private void OnReceiversChanged()
     {
         IsMirroring = Receivers.Any(r => r.IsMirroring);
+        // When nothing is mirroring any more, drop back to live so the next session doesn't start frozen or black.
+        if (!IsMirroring && _engine.Output != OutputMode.Live) { _engine.GoLive(); OnOutputChanged(); }
         OnPropertyChanged(nameof(HasReceivers));
         OnPropertyChanged(nameof(CanChangeSettings));
         OnPropertyChanged(nameof(Headline));
         OnPropertyChanged(nameof(Subhead));
         OnPropertyChanged(nameof(EmptyText));
+        FreezeCommand.RaiseCanExecuteChanged();
+        BlackScreenCommand.RaiseCanExecuteChanged();
+        GoLiveCommand.RaiseCanExecuteChanged();
+        StartServiceCommand.RaiseCanExecuteChanged();
+        OnPropertyChanged(nameof(CanStartService));
     }
 
     private IScreenCapture CreateCapture() => new DesktopDuplicationCapture(SelectedDisplay?.Info, FrameRate);
@@ -489,6 +672,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _discoveryCts.Cancel();
+        foreach (var item in _reconnects.Keys.ToList()) CancelReconnect(item);
+        DisplayAwake.KeepAwake(false);
         if (_discoveryLoop is not null) await _discoveryLoop.ConfigureAwait(false);
         await _engine.DisposeAsync();
         await _host.DisposeAsync();
