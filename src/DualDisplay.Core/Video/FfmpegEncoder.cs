@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using DualDisplay.Core.Pipeline;
 
@@ -21,7 +22,13 @@ public sealed class FfmpegEncoder : IVideoEncoder
     private Stream? _stdin;
     private Task? _reader;
     private int _width, _height;
-    private long _packetIndex;
+
+    /// <summary>
+    /// The capture time of each frame handed to ffmpeg, in order, so every encoded packet can carry the wall-clock
+    /// time of the frame it came from.
+    /// </summary>
+    private readonly ConcurrentQueue<TimeSpan> _frameTimes = new();
+    private TimeSpan _lastTimestamp;
 
     public FfmpegEncoder(string ffmpegPath, string codec, int frameRate = 30, int bitrateKbps = 8000)
     {
@@ -47,6 +54,8 @@ public sealed class FfmpegEncoder : IVideoEncoder
 
         try
         {
+            // Queued before the write so the reader thread always has it by the time the packet comes back.
+            _frameTimes.Enqueue(frame.Timestamp);
             _stdin!.Write(frame.Pixels.Span);
         }
         catch (IOException)
@@ -134,8 +143,15 @@ public sealed class FfmpegEncoder : IVideoEncoder
 
     private void Emit(AccessUnit unit)
     {
-        // No B-frames, so output order is capture order and timestamps can be derived from the frame index.
-        var timestamp = TimeSpan.FromSeconds((double)_packetIndex++ / _frameRate);
+        // No B-frames (-bf 0), so ffmpeg returns one access unit per input frame in capture order: each one takes
+        // the wall-clock time of the frame that produced it. Counting frames instead (index / frame rate) would
+        // make the stream run slow whenever the PC can't sustain the nominal rate, and that error accumulates
+        // without limit -- the TVs fall further and further behind real time and their buffer runs dry.
+        // If the queue is somehow empty, carry on from the last time so the stream never jumps backwards.
+        var timestamp = _frameTimes.TryDequeue(out var captured)
+            ? captured
+            : _lastTimestamp + TimeSpan.FromSeconds(1.0 / _frameRate);
+        _lastTimestamp = timestamp;
         PacketReady?.Invoke(new EncodedPacket(unit.Data, timestamp, unit.IsKeyFrame, _width, _height));
     }
 
