@@ -211,23 +211,40 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         OnReceiversChanged();
     }
 
-    /// <summary>When a setting changes mid-stream, rebuild the pipeline so it takes effect without the user reconnecting.</summary>
+    /// <summary>
+    /// When a setting changes mid-stream (the source, the quality, or flipping Mirror/Extend, which changes the
+    /// source), rebuild the streams so it takes effect without the user reconnecting. Cast and DLNA TVs are
+    /// reconnected rather than restarted in place: a restart rewinds the encoder's clock to zero, and because
+    /// those TVs keep playing the same stream the timestamps jump backwards and the TV re-buffers for several
+    /// seconds. A fresh connection starts a clean stream from zero — the same path as choosing the mode before
+    /// connecting, which already works. Browser viewers handle the in-place restart themselves, so they just ride
+    /// the engine restart.
+    /// </summary>
     private void ApplyLiveSettingChange(string what)
     {
         if (!IsMirroring) return;
+        _ = RebuildStreamsAsync(what);
+    }
+
+    private async Task RebuildStreamsAsync(string what)
+    {
         Notice = $"Applying the new {what}…";
-        _ = Task.Run(async () =>
+        try
         {
-            try
+            // Reconnect each TV so it gets a clean stream; browser viewers are covered by the engine restart below.
+            foreach (var item in Receivers.Where(r => r.IsActive && r.Viewer is null).ToList())
             {
-                await _engine.RestartAsync();
-                Ui(() => { if (Notice == $"Applying the new {what}…") Notice = ""; });
+                await DisconnectAsync(item);
+                await ConnectAsync(item);
             }
-            catch (Exception ex)
-            {
-                Ui(() => Notice = $"Couldn't apply the new {what}: {ex.Message}");
-            }
-        });
+            await _engine.RestartAsync();
+            if (Notice == $"Applying the new {what}…") Notice = "";
+        }
+        catch (Exception ex)
+        {
+            Notice = $"Couldn't apply the new {what}: {ex.Message}";
+        }
+        OnReceiversChanged();
     }
 
     // ---- Live output controls: freeze, black/logo screen, lock mode, one-tap Start Service (Batch 1) ----
