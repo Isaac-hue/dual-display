@@ -1,4 +1,5 @@
 using DualDisplay.Core.Dlna;
+using DualDisplay.Core.Pipeline;
 using DualDisplay.Core.Video;
 using Xunit;
 
@@ -54,6 +55,25 @@ public class VideoTests
         Assert.True(packets[15].IsKeyFrame); // half-second keyframe interval (keyframe twice a second at 30 fps)
         Assert.True(packets[30].IsKeyFrame);
         Assert.False(packets[1].IsKeyFrame);
+    }
+
+    [RequiresFfmpegFact]
+    public void Encoder_KeepsRealTime_WhenFramesArriveSlowerThanNominal()
+    {
+        // A PC that can't sustain the nominal rate delivers fewer frames, spaced further apart. The stream has to
+        // follow that real clock: timing it by counting frames would make it run slow, and the TVs would fall
+        // further behind real time every second and eventually starve.
+        var packets = new List<EncodedPacket>();
+        using (var encoder = new FfmpegEncoder(FfmpegLocator.FindFfmpeg()!, "libx264", frameRate: 30))
+        {
+            encoder.PacketReady += p => { lock (packets) packets.Add(p); };
+            for (var i = 0; i < 30; i++) encoder.Submit(TestMedia.Frame(i, frameRate: 15)); // half the nominal rate
+        }
+
+        Assert.Equal(30, packets.Count);
+        // ~1.93 s of real time (29/15), not the 0.97 s (29/30) a frame counter would have produced.
+        Assert.Equal(29.0 / 15, packets[^1].Timestamp.TotalSeconds, 2);
+        Assert.True(packets.Zip(packets.Skip(1)).All(p => p.Second.Timestamp > p.First.Timestamp), "timestamps must advance");
     }
 
     [RequiresFfmpegFact]
