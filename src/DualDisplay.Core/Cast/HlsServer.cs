@@ -29,6 +29,14 @@ public sealed class HlsServer : IAsyncDisposable
     /// </summary>
     private static readonly TimeSpan MinSegmentDuration = TimeSpan.FromSeconds(0.45);
 
+    /// <summary>
+    /// Tells the player to start, and hold, this far back from the live edge instead of HLS's default of three
+    /// target-durations. With sub-second segments the target-duration rounds up to one second, so that default
+    /// parks the TV about three seconds behind live — the bulk of the switch lag. About a second keeps the TVs
+    /// close to live for near-immediate scripture and picture changes while leaving a little slack for Wi-Fi jitter.
+    /// </summary>
+    private static readonly TimeSpan LiveEdgeOffset = TimeSpan.FromSeconds(1.0);
+
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _cts = new();
     private readonly TsMuxer _muxer;
@@ -103,6 +111,8 @@ public sealed class HlsServer : IAsyncDisposable
                 .Append("#EXTM3U\n#EXT-X-VERSION:3\n")
                 .Append(CultureInfo.InvariantCulture, $"#EXT-X-TARGETDURATION:{Math.Max(1, target)}\n")
                 .Append(CultureInfo.InvariantCulture, $"#EXT-X-MEDIA-SEQUENCE:{(listed.Count == 0 ? _nextSequence : listed[0].Sequence)}\n");
+            if (listed.Count > 0)
+                text.Append(CultureInfo.InvariantCulture, $"#EXT-X-START:TIME-OFFSET=-{LiveEdgeOffset.TotalSeconds:0.000}\n");
             foreach (var segment in listed)
                 text.Append(CultureInfo.InvariantCulture, $"#EXTINF:{segment.Duration.TotalSeconds:0.000},\nseg{segment.Sequence}.ts\n");
             return text.ToString();

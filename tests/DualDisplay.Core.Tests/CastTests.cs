@@ -88,6 +88,7 @@ public class CastTests
         var playlist = server.BuildPlaylist();
 
         Assert.Contains("#EXT-X-MEDIA-SEQUENCE:15", playlist);
+        Assert.Contains("#EXT-X-START:TIME-OFFSET=-", playlist); // keep the TVs near the live edge, not 3 segments back
         Assert.Equal(5, playlist.Split('\n').Count(l => l.StartsWith("seg", StringComparison.Ordinal)));
         Assert.EndsWith("seg19.ts\n", playlist);
     }
