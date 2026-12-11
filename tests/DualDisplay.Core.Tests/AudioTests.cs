@@ -59,6 +59,27 @@ public class AudioTests
     }
 
     [RequiresFfmpegFact]
+    public void AacEncoder_Resamples44100Input_To48000Hz()
+    {
+        var frames = TestMedia.EncodeAudio(seconds: 0.5, sampleRate: 44100, channels: 2);
+        Assert.NotEmpty(frames);
+
+        // ISO/IEC 14496-3 sampling_frequency_index 3 = 48000 Hz (bits 5..2 of ADTS header byte 2).
+        foreach (var frame in frames)
+        {
+            var span = frame.Data.Span;
+            Assert.True(span.Length >= 7);
+            var sampleRateIndex = (span[2] >> 2) & 0x0F;
+            Assert.Equal(3, sampleRateIndex);
+        }
+
+        // Frame timestamps must advance by 1024 / 48000 seconds per AAC frame.
+        Assert.True(frames.Count >= 2);
+        var expectedStep = TimeSpan.FromSeconds(1024.0 / FfmpegAacEncoder.OutputSampleRate);
+        Assert.InRange(Math.Abs((frames[1].Timestamp - frames[0].Timestamp - expectedStep).TotalMilliseconds), 0, 0.01);
+    }
+
+    [RequiresFfmpegFact]
     public void Muxer_WithAudio_CarriesBothVideoAndAudio()
     {
         var video = TestMedia.EncodeFrames(60);          // ~2s of 320x240 h264
