@@ -1,11 +1,12 @@
 using System.IO;
 using System.Text.Json;
+using DualDisplay.Core.Diagnostics;
 
 namespace DualDisplay.App;
 
 /// <summary>
-/// Small persisted settings that aren't the remembered TV list: currently the logo image shown on the black
-/// screen. Stored as JSON next to remembered.json in %AppData%.
+/// Persisted user preferences (logo path, quality preset, audio toggle, Mirror/Extend mode, and Lock mode)
+/// stored as JSON next to remembered.json in %AppData%.
 /// </summary>
 public sealed class AppSettings
 {
@@ -17,21 +18,40 @@ public sealed class AppSettings
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Dual Display", "settings.json");
         var loaded = Load(_path);
         LogoPath = loaded.LogoPath;
+        QualityLabel = loaded.QualityLabel;
+        AudioEnabled = loaded.AudioEnabled;
+        IsExtend = loaded.IsExtend;
+        LockMode = loaded.LockMode;
     }
 
     /// <summary>Full path to the logo image shown centred on the black screen, or null for a plain black screen.</summary>
     public string? LogoPath { get; set; }
 
+    /// <summary>Label of the last chosen quality preset (e.g. "Balanced").</summary>
+    public string? QualityLabel { get; set; }
+
+    /// <summary>Whether system audio streaming was turned on.</summary>
+    public bool AudioEnabled { get; set; }
+
+    /// <summary>Whether Extend mode was selected rather than Mirror mode.</summary>
+    public bool IsExtend { get; set; }
+
+    /// <summary>Whether Lock mode (keep screen awake) was turned on.</summary>
+    public bool LockMode { get; set; }
+
     public void Save()
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-            File.WriteAllText(_path, JsonSerializer.Serialize(new Stored(LogoPath)));
+            var directory = Path.GetDirectoryName(_path)!;
+            Directory.CreateDirectory(directory);
+            var temp = Path.Combine(directory, $".settings.{Guid.NewGuid():N}.tmp");
+            File.WriteAllText(temp, JsonSerializer.Serialize(new Stored(LogoPath, QualityLabel, AudioEnabled, IsExtend, LockMode)));
+            File.Move(temp, _path, overwrite: true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Not being able to persist a setting is not worth interrupting the user over.
+            DiagnosticLog.Warn("Could not save settings.json", ex);
         }
     }
 
@@ -44,10 +64,15 @@ public sealed class AppSettings
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
-            // A missing or corrupt file just means defaults.
+            DiagnosticLog.Warn("Could not read settings.json; using defaults", ex);
         }
-        return new Stored(null);
+        return new Stored(null, null, false, false, false);
     }
 
-    private sealed record Stored(string? LogoPath);
+    private sealed record Stored(
+        string? LogoPath,
+        string? QualityLabel = null,
+        bool AudioEnabled = false,
+        bool IsExtend = false,
+        bool LockMode = false);
 }

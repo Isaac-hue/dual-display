@@ -5,6 +5,8 @@ using System.Windows;
 using System.Windows.Data;
 using System.Windows.Input;
 
+using DualDisplay.Core.Diagnostics;
+
 namespace DualDisplay.App;
 
 public abstract class ObservableObject : INotifyPropertyChanged
@@ -31,7 +33,17 @@ public sealed class RelayCommand(Func<Task> execute, Func<bool>? canExecute = nu
 
     public bool CanExecute(object? parameter) => canExecute?.Invoke() ?? true;
 
-    public async void Execute(object? parameter) => await execute();
+    public async void Execute(object? parameter)
+    {
+        try
+        {
+            await execute();
+        }
+        catch (Exception ex)
+        {
+            DiagnosticLog.Error("Unhandled UI command exception", ex);
+        }
+    }
 
     public void RaiseCanExecuteChanged() => CanExecuteChanged?.Invoke(this, EventArgs.Empty);
 }

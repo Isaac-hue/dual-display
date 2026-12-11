@@ -38,8 +38,15 @@ internal sealed record CastMessage(string SourceId, string DestinationId, string
                 case Varint:
                     ReadVarint(data, ref offset);
                     break;
+                case 1: // 64-bit fixed
+                    if (data.Length - offset < 8) throw new InvalidDataException("Truncated 64-bit field in Cast message.");
+                    offset += 8;
+                    break;
                 case LengthDelimited:
-                    var length = (int)ReadVarint(data, ref offset);
+                    var rawLength = ReadVarint(data, ref offset);
+                    if (rawLength > (ulong)(data.Length - offset))
+                        throw new InvalidDataException("Truncated length-delimited field in Cast message.");
+                    var length = (int)rawLength;
                     var value = data.Slice(offset, length);
                     offset += length;
                     var text = field is SourceIdField or DestinationIdField or NamespaceField or PayloadUtf8Field ? Encoding.UTF8.GetString(value) : "";
@@ -47,6 +54,10 @@ internal sealed record CastMessage(string SourceId, string DestinationId, string
                     else if (field == DestinationIdField) destination = text;
                     else if (field == NamespaceField) ns = text;
                     else if (field == PayloadUtf8Field) payload = text;
+                    break;
+                case 5: // 32-bit fixed
+                    if (data.Length - offset < 4) throw new InvalidDataException("Truncated 32-bit field in Cast message.");
+                    offset += 4;
                     break;
                 default:
                     throw new InvalidDataException($"Unexpected protobuf wire type in Cast message (field {field}).");
@@ -84,6 +95,7 @@ internal sealed record CastMessage(string SourceId, string DestinationId, string
         ulong value = 0;
         for (var shift = 0; shift < 64; shift += 7)
         {
+            if (offset >= data.Length) throw new InvalidDataException("Truncated varint in Cast message.");
             var b = data[offset++];
             value |= (ulong)(b & 0x7F) << shift;
             if (b < 0x80) return value;

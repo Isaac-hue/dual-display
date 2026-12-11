@@ -20,6 +20,7 @@ public sealed class LiveStreamServer : IAsyncDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly List<Client> _clients = [];
     private readonly object _clientsLock = new();
+    private long _lastActiveTick = Environment.TickCount64;
     private Task? _acceptLoop;
 
     public LiveStreamServer(IPAddress bindAddress, int port = 0) => _listener = new TcpListener(bindAddress, port);
@@ -28,8 +29,22 @@ public sealed class LiveStreamServer : IAsyncDisposable
 
     public int ClientCount { get { lock (_clientsLock) return _clients.Count; } }
 
+    /// <summary>How long the server has had zero active stream clients (zero while at least one TV is connected).</summary>
+    internal TimeSpan IdleDuration
+    {
+        get
+        {
+            lock (_clientsLock)
+            {
+                if (_clients.Count > 0) return TimeSpan.Zero;
+                return TimeSpan.FromMilliseconds(Math.Max(0, Environment.TickCount64 - _lastActiveTick));
+            }
+        }
+    }
+
     public void Start()
     {
+        lock (_clientsLock) _lastActiveTick = Environment.TickCount64;
         _listener.Start();
         _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
     }
@@ -39,6 +54,7 @@ public sealed class LiveStreamServer : IAsyncDisposable
     {
         lock (_clientsLock)
         {
+            if (_clients.Count > 0) _lastActiveTick = Environment.TickCount64;
             foreach (var client in _clients)
             {
                 if (!client.Synced)
@@ -80,15 +96,22 @@ public sealed class LiveStreamServer : IAsyncDisposable
             return;
         }
 
+        lock (_clientsLock) _lastActiveTick = Environment.TickCount64;
         await stream.WriteAsync(Encoding.ASCII.GetBytes(ResponseHead), cancellationToken).ConfigureAwait(false);
         if (method == "HEAD") return;
 
         var client = new Client();
-        lock (_clientsLock) _clients.Add(client);
+        lock (_clientsLock)
+        {
+            _clients.Add(client);
+            _lastActiveTick = Environment.TickCount64;
+        }
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var disconnectWatcher = WatchForDisconnectAsync(stream, linked);
         try
         {
-            await foreach (var chunk in client.Queue.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
-                await stream.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
+            await foreach (var chunk in client.Queue.Reader.ReadAllAsync(linked.Token).ConfigureAwait(false))
+                await stream.WriteAsync(chunk, linked.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
         {
@@ -96,8 +119,28 @@ public sealed class LiveStreamServer : IAsyncDisposable
         }
         finally
         {
-            lock (_clientsLock) _clients.Remove(client);
+            linked.Cancel();
+            lock (_clientsLock)
+            {
+                _clients.Remove(client);
+                _lastActiveTick = Environment.TickCount64;
+            }
+            await disconnectWatcher.ConfigureAwait(false);
         }
+    }
+
+    /// <summary>Watches the inbound half of the HTTP socket for EOF so a TV closing the stream is noticed immediately.</summary>
+    private static async Task WatchForDisconnectAsync(NetworkStream stream, CancellationTokenSource linked)
+    {
+        var buffer = new byte[16];
+        try
+        {
+            while (await stream.ReadAsync(buffer, linked.Token).ConfigureAwait(false) > 0) { }
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or ObjectDisposedException)
+        {
+        }
+        try { linked.Cancel(); } catch (ObjectDisposedException) { }
     }
 
     internal static string ResponseHead =>

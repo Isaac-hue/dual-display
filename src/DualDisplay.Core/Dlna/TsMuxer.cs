@@ -31,7 +31,8 @@ public sealed class TsMuxer
     /// <summary>Returns the TS packets for one video access unit (length is a multiple of 188).</summary>
     public byte[] Mux(EncodedPacket packet)
     {
-        using var output = new MemoryStream();
+        var estimatedPackets = (14 + packet.Data.Length) / 180 + (packet.IsKeyFrame ? 4 : 2);
+        using var output = new MemoryStream(estimatedPackets * PacketSize);
         if (packet.IsKeyFrame)
         {
             WriteSection(output, 0x0000, BuildPat());
@@ -46,7 +47,8 @@ public sealed class TsMuxer
     /// <summary>Returns the TS packets for one ADTS AAC audio frame (length is a multiple of 188).</summary>
     public byte[] MuxAudio(EncodedAudio audio)
     {
-        using var output = new MemoryStream();
+        var estimatedPackets = (14 + audio.Data.Length) / 180 + 2;
+        using var output = new MemoryStream(estimatedPackets * PacketSize);
         var pts = (long)(audio.Timestamp.TotalSeconds * 90_000) + PtsDelay;
         WritePes(output, AudioPid, AudioStreamId, audio.Data.Span, pts, pcr: null, randomAccess: false, setLength: true);
         return output.ToArray();
@@ -56,7 +58,8 @@ public sealed class TsMuxer
     {
         // PES header: stream id, PTS only (no B-frames, so DTS == PTS). Video uses an unbounded length (allowed),
         // audio sets the real length as some decoders expect it.
-        var header = new byte[14];
+        Span<byte> header = stackalloc byte[14];
+        header.Clear();
         header[2] = 0x01;
         header[3] = streamId;
         if (setLength)
@@ -68,69 +71,96 @@ public sealed class TsMuxer
         header[6] = 0x80;
         header[7] = 0x80;
         header[8] = 5;
-        WriteTimestamp(header.AsSpan(9), 0x2, pts);
+        WriteTimestamp(header[9..], 0x2, pts);
 
-        var pes = new byte[header.Length + data.Length];
-        header.CopyTo(pes, 0);
-        data.CopyTo(pes.AsSpan(header.Length));
+        var totalPesLength = header.Length + data.Length;
+        Span<byte> packet = stackalloc byte[PacketSize];
+        Span<byte> adaptation = stackalloc byte[PayloadSize];
 
         var offset = 0;
         var first = true;
-        while (offset < pes.Length)
+        while (offset < totalPesLength)
         {
-            List<byte>? adaptation = null;
+            var adaptationLen = -1; // -1 = no adaptation field; >= 0 = adaptation_field_length
             if (first && pcr is { } pcrValue)
             {
-                adaptation = [(byte)(0x10 | (randomAccess ? 0x40 : 0x00))]; // PCR flag, random access indicator
-                adaptation.AddRange(EncodePcr(pcrValue));
+                adaptation[0] = (byte)(0x10 | (randomAccess ? 0x40 : 0x00)); // PCR flag, random access indicator
+                WritePcr(adaptation.Slice(1, 6), pcrValue);
+                adaptationLen = 7;
             }
             else if (first && randomAccess)
             {
-                adaptation = [0x40]; // random access indicator, no PCR
+                adaptation[0] = 0x40; // random access indicator, no PCR
+                adaptationLen = 1;
             }
 
-            var space = PayloadSize - (adaptation is null ? 0 : 1 + adaptation.Count);
-            var count = Math.Min(space, pes.Length - offset);
+            var space = PayloadSize - (adaptationLen < 0 ? 0 : 1 + adaptationLen);
+            var count = Math.Min(space, totalPesLength - offset);
             var stuffing = space - count;
             if (stuffing > 0)
             {
-                if (adaptation is null)
+                if (adaptationLen < 0)
                 {
-                    adaptation = [];
-                    if (stuffing > 1) adaptation.Add(0x00); // flags byte, then 0xFF padding
-                    stuffing -= 1 + adaptation.Count;
+                    if (stuffing == 1)
+                    {
+                        adaptationLen = 0; // 1-byte adaptation stuffing (adaptation_field_length = 0)
+                    }
+                    else
+                    {
+                        adaptation[0] = 0x00; // flags byte, then 0xFF padding
+                        adaptation.Slice(1, stuffing - 2).Fill(0xFF);
+                        adaptationLen = stuffing - 1;
+                    }
                 }
-                adaptation.AddRange(Enumerable.Repeat((byte)0xFF, stuffing));
+                else
+                {
+                    adaptation.Slice(adaptationLen, stuffing).Fill(0xFF);
+                    adaptationLen += stuffing;
+                }
             }
 
-            var packet = new byte[PacketSize];
-            WriteHeader(packet, pid, payloadStart: first, hasAdaptation: adaptation is not null);
+            WriteHeader(packet, pid, payloadStart: first, hasAdaptation: adaptationLen >= 0);
             var position = 4;
-            if (adaptation is not null)
+            if (adaptationLen >= 0)
             {
-                packet[position++] = (byte)adaptation.Count;
-                adaptation.CopyTo(packet, position);
-                position += adaptation.Count;
+                packet[position++] = (byte)adaptationLen;
+                if (adaptationLen > 0)
+                {
+                    adaptation[..adaptationLen].CopyTo(packet[position..]);
+                    position += adaptationLen;
+                }
             }
-            pes.AsSpan(offset, count).CopyTo(packet.AsSpan(position));
-            output.Write(packet);
 
+            var payloadTarget = packet.Slice(position, count);
+            var copied = 0;
+            if (offset < header.Length)
+            {
+                copied = Math.Min(header.Length - offset, count);
+                header.Slice(offset, copied).CopyTo(payloadTarget);
+            }
+            if (copied < count)
+            {
+                var dataOffset = Math.Max(0, offset - header.Length);
+                data.Slice(dataOffset, count - copied).CopyTo(payloadTarget[copied..]);
+            }
+
+            output.Write(packet);
             offset += count;
             first = false;
         }
     }
 
-    private void WriteSection(Stream output, ushort pid, byte[] section)
+    private void WriteSection(Stream output, ushort pid, ReadOnlySpan<byte> section)
     {
-        var packet = new byte[PacketSize];
-        Array.Fill(packet, (byte)0xFF);
+        Span<byte> packet = stackalloc byte[PacketSize];
+        packet.Fill(0xFF);
         WriteHeader(packet, pid, payloadStart: true, hasAdaptation: false);
         packet[4] = 0; // pointer field
-        section.CopyTo(packet, 5);
+        section.CopyTo(packet[5..]);
         output.Write(packet);
     }
 
-    private void WriteHeader(byte[] packet, ushort pid, bool payloadStart, bool hasAdaptation)
+    private void WriteHeader(Span<byte> packet, ushort pid, bool payloadStart, bool hasAdaptation)
     {
         _continuity.TryGetValue(pid, out var cc);
         _continuity[pid] = (byte)((cc + 1) & 0x0F);
@@ -203,13 +233,14 @@ public sealed class TsMuxer
         target[4] = (byte)(((ts << 1) & 0xFE) | 1);
     }
 
-    private static byte[] EncodePcr(long pcr)
+    private static void WritePcr(Span<byte> target, long pcr)
     {
         pcr &= 0x1FFFFFFFF; // 33-bit base, extension 0
-        return
-        [
-            (byte)(pcr >> 25), (byte)(pcr >> 17), (byte)(pcr >> 9), (byte)(pcr >> 1),
-            (byte)(((pcr & 1) << 7) | 0x7E), 0x00,
-        ];
+        target[0] = (byte)(pcr >> 25);
+        target[1] = (byte)(pcr >> 17);
+        target[2] = (byte)(pcr >> 9);
+        target[3] = (byte)(pcr >> 1);
+        target[4] = (byte)(((pcr & 1) << 7) | 0x7E);
+        target[5] = 0x00;
     }
 }

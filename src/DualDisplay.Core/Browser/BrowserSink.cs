@@ -19,6 +19,7 @@ public sealed class BrowserSink(BrowserViewer viewer) : IReceiverSink, IAudioRec
 
     private readonly Fmp4Muxer _muxer = new();
     private string? _codec;
+    private int _width, _height;
     private bool _waitingForKeyFrame = true;
     private TimeSpan? _start;
     private TimeSpan _last;
@@ -39,6 +40,13 @@ public sealed class BrowserSink(BrowserViewer viewer) : IReceiverSink, IAudioRec
     {
         EnsureConnected();
 
+        // If a captured window or display changed resolution mid-stream, re-initialize the player with new SPS/PPS.
+        if (!_waitingForKeyFrame && _codec is not null &&
+            packet.Width > 0 && packet.Height > 0 && (packet.Width != _width || packet.Height != _height))
+        {
+            OnStreamReset();
+        }
+
         if (_waitingForKeyFrame)
         {
             if (!packet.IsKeyFrame) return;
@@ -52,7 +60,7 @@ public sealed class BrowserSink(BrowserViewer viewer) : IReceiverSink, IAudioRec
             _duration = (uint)Math.Max(1, (packet.Timestamp - _last).TotalSeconds * Fmp4Muxer.Timescale);
         _last = packet.Timestamp;
 
-        var decodeTime = (long)((packet.Timestamp - _start.Value).TotalSeconds * Fmp4Muxer.Timescale);
+        var decodeTime = (long)Math.Max(0, (packet.Timestamp - _start.Value).TotalSeconds * Fmp4Muxer.Timescale);
         var fragment = _muxer.Fragment(packet.Data.Span, decodeTime, _duration, packet.IsKeyFrame);
         if (!viewer.TrySendBinary([MessageFragment, .. fragment])) _waitingForKeyFrame = true;
     }
@@ -61,8 +69,10 @@ public sealed class BrowserSink(BrowserViewer viewer) : IReceiverSink, IAudioRec
     public async ValueTask SendAudioAsync(EncodedAudio audio, CancellationToken cancellationToken)
     {
         EnsureConnected();
-        // Hold audio until the video track has sent its init segment, so the page has a Media Source to attach to.
-        if (_waitingForKeyFrame || _codec is null) return;
+        // Hold audio until the video track has sent its init segment and anchored the shared _start timestamp.
+        if (_waitingForKeyFrame || _codec is null || _start is null) return;
+        // Skip any audio frame captured before the first forwarded video keyframe rather than stacking it at zero.
+        if (audio.Timestamp < _start.Value) return;
         if (AdtsFrame.TryParse(audio.Data.Span, out var header) is false) return;
 
         if (!_audioReady)
@@ -90,7 +100,7 @@ public sealed class BrowserSink(BrowserViewer viewer) : IReceiverSink, IAudioRec
         // video keyframe, so the first audio frame it forwards is already some way into the stream. Zeroing
         // audio to that first forwarded frame shifted the whole soundtrack out of sync with the picture (the
         // lag heard on the iPad). Measuring both tracks from _start keeps sound and picture aligned.
-        var decodeTime = (long)Math.Max(0, (audio.Timestamp - _start!.Value).TotalSeconds * _audioSampleRate);
+        var decodeTime = (long)((audio.Timestamp - _start!.Value).TotalSeconds * _audioSampleRate);
         var fragment = _muxer.AudioFragment(audio.Data.Span[header.HeaderLength..], decodeTime, AacSamplesPerFrame);
         viewer.TrySendBinary([MessageAudioFragment, .. fragment]);
     }
@@ -104,6 +114,8 @@ public sealed class BrowserSink(BrowserViewer viewer) : IReceiverSink, IAudioRec
     {
         _waitingForKeyFrame = true;
         _codec = null;
+        _width = 0;
+        _height = 0;
         _start = null;
         _last = default;
         _audioReady = false;
@@ -114,16 +126,18 @@ public sealed class BrowserSink(BrowserViewer viewer) : IReceiverSink, IAudioRec
     {
         var codec = H264Info.CodecString(keyframe.Data.Span);
         if (codec is null) return false;
-        if (codec == _codec) return true;
+        var width = keyframe.Width > 0 ? keyframe.Width : FallbackWidth;
+        var height = keyframe.Height > 0 ? keyframe.Height : FallbackHeight;
+        if (codec == _codec && width == _width && height == _height) return true;
 
-        var init = Fmp4Muxer.InitSegment(keyframe.Data.Span,
-            keyframe.Width > 0 ? keyframe.Width : FallbackWidth,
-            keyframe.Height > 0 ? keyframe.Height : FallbackHeight);
+        var init = Fmp4Muxer.InitSegment(keyframe.Data.Span, width, height);
         if (init is null) return false;
 
         await viewer.SendTextAsync($$"""{"type":"config","mime":"video/mp4; codecs=\"{{codec}}\""}""", cancellationToken).ConfigureAwait(false);
         if (!viewer.TrySendBinary([MessageInit, .. init])) return false;
         _codec = codec;
+        _width = width;
+        _height = height;
         return true;
     }
 

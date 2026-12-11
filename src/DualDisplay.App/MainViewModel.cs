@@ -9,6 +9,7 @@ using System.Windows.Threading;
 using DualDisplay.Capture;
 using DualDisplay.Core.Browser;
 using DualDisplay.Core.Cast;
+using DualDisplay.Core.Diagnostics;
 using DualDisplay.Core.Discovery;
 using DualDisplay.Core.Dlna;
 using DualDisplay.Core.Pipeline;
@@ -60,7 +61,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly Dictionary<string, Receiver> _latestReceivers = [];
     private readonly Dictionary<ReceiverItem, CancellationTokenSource> _reconnects = [];
     private readonly RememberedReceivers _remembered = new();
+    private readonly AppSettings _settings = new();
     private readonly CancellationTokenSource _discoveryCts = new();
+    private readonly SemaphoreSlim _rebuildGate = new(1, 1);
     private Task? _discoveryLoop;
     private readonly BrowserReceiverHost _host = new();
     private readonly MirrorEngine _engine;
@@ -70,12 +73,14 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private ImageSource? _qrCode;
     private WriteableBitmap? _preview;
     private DateTime _lastPreview;
+    private int _previewBusy;
     private IReadOnlyList<ShareTarget> _shareTargets = [];
     private ShareTarget? _selectedTarget;
     private int _captureWidth = 1920, _captureHeight = 1080;
     private QualityOption _selectedQuality;
     private bool _audioEnabled;
     private bool _isExtend;
+    private bool _lockMode;
 
     public MainViewModel(Dispatcher dispatcher)
     {
@@ -89,13 +94,24 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _host.ViewerLeft += viewer => Ui(() => _ = RemoveViewerAsync(viewer));
 
         Qualities = [new("Balanced", 10000), new("Best quality", 16000), new("Low bandwidth", 5000)];
-        _selectedQuality = Qualities[0];
+        _selectedQuality = Qualities.FirstOrDefault(q => string.Equals(q.Label, _settings.QualityLabel, StringComparison.OrdinalIgnoreCase))
+            ?? Qualities[0];
+        _audioEnabled = _settings.AudioEnabled;
+        _engine.AudioEnabled = _audioEnabled;
+        _lockMode = _settings.LockMode;
+        if (_lockMode) DisplayAwake.KeepAwake(true);
+
         _shareTargets = LoadShareTargets();
         _selectedTarget = _shareTargets.FirstOrDefault();
+        if (_settings.IsExtend)
+        {
+            _isExtend = true;
+            SelectExtendedTarget();
+        }
 
-        RefreshCommand = new RelayCommand(RefreshAsync, () => !_searching);
+        RefreshCommand = new RelayCommand(() => RefreshAsync(), () => !_searching);
         RescanTargetsCommand = new RelayCommand(RescanShareTargets);
-        CopyUrlCommand = new RelayCommand(() => Clipboard.SetText(ViewerUrl));
+        CopyUrlCommand = new RelayCommand(() => { if (!string.IsNullOrEmpty(ViewerUrl)) Clipboard.SetText(ViewerUrl); });
         FreezeCommand = new RelayCommand(ToggleFreeze, () => IsMirroring);
         BlackScreenCommand = new RelayCommand(ToggleBlackScreen, () => IsMirroring);
         GoLiveCommand = new RelayCommand(GoLive, () => IsMirroring && _engine.Output != OutputMode.Live);
@@ -119,9 +135,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         ? "Looking for screens on your network…"
         : "No screens found yet. Turn on a smart TV or Chromecast on this network, or open the address below in a browser on your Mac or TV.";
 
-    public bool IsMirroring { get => _isMirroring; private set { if (SetField(ref _isMirroring, value)) OnPropertyChanged(nameof(CanChangeSettings)); } }
-
-    public bool CanChangeSettings => !Receivers.Any(r => r.IsActive);
+    public bool IsMirroring { get => _isMirroring; private set => SetField(ref _isMirroring, value); }
 
     public string Headline => IsMirroring ? "Mirroring your screen" : "Ready to mirror";
 
@@ -146,8 +160,23 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public ImageSource? QrCode { get => _qrCode; private set => SetField(ref _qrCode, value); }
     public ImageSource? Preview => _preview;
 
-    public ShareTarget? SelectedTarget { get => _selectedTarget; set { if (SetField(ref _selectedTarget, value)) ApplyLiveSettingChange("source"); } }
-    public QualityOption SelectedQuality { get => _selectedQuality; set { if (SetField(ref _selectedQuality, value)) ApplyLiveSettingChange("quality"); } }
+    public ShareTarget? SelectedTarget
+    {
+        get => _selectedTarget;
+        set { if (SetField(ref _selectedTarget, value)) ApplyLiveSettingChange("source"); }
+    }
+
+    public QualityOption SelectedQuality
+    {
+        get => _selectedQuality;
+        set
+        {
+            if (!SetField(ref _selectedQuality, value)) return;
+            _settings.QualityLabel = value.Label;
+            _settings.Save();
+            ApplyLiveSettingChange("quality");
+        }
+    }
 
     private const string ExtendHint = "Extend is on: the screens show a separate desktop, not a copy of this one. Drag the window you want on the TVs (for example PowerPoint's presenter view puts the slides on the TVs and keeps your notes here).";
     private const string NoExtendHint = "To extend, this PC needs a second screen. If you ticked \"Set up an Extend virtual screen\" during setup, restart the PC once and it will appear. Otherwise re-run the installer and tick that box. Meanwhile the screens show a copy of this one.";
@@ -156,7 +185,18 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     /// Mirror shows a copy of this PC's screen on the TVs; Extend makes the TVs a separate desktop (the virtual
     /// screen added at setup, or a real second monitor) so you can put, say, slides on the TVs and notes here.
     /// </summary>
-    public bool IsExtend { get => _isExtend; set { if (SetField(ref _isExtend, value)) { OnPropertyChanged(nameof(IsMirrorMode)); OnModeChanged(); } } }
+    public bool IsExtend
+    {
+        get => _isExtend;
+        set
+        {
+            if (!SetField(ref _isExtend, value)) return;
+            _settings.IsExtend = value;
+            _settings.Save();
+            OnPropertyChanged(nameof(IsMirrorMode));
+            OnModeChanged();
+        }
+    }
 
     /// <summary>The other half of the Mirror/Extend toggle, so clicking "Mirror" turns Extend off.</summary>
     public bool IsMirrorMode { get => !_isExtend; set { if (value) IsExtend = false; } }
@@ -181,34 +221,22 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     /// <summary>Whether to also send this PC's sound to the screens (Chromecast, DLNA TVs and browser viewers).</summary>
-    public bool AudioEnabled { get => _audioEnabled; set { if (SetField(ref _audioEnabled, value)) ApplyAudioChange(); } }
+    public bool AudioEnabled
+    {
+        get => _audioEnabled;
+        set
+        {
+            if (!SetField(ref _audioEnabled, value)) return;
+            _settings.AudioEnabled = value;
+            _settings.Save();
+            ApplyAudioChange();
+        }
+    }
 
     private void ApplyAudioChange()
     {
         _engine.AudioEnabled = AudioEnabled;
-        if (IsMirroring) _ = ReapplyAudioAsync();
-    }
-
-    /// <summary>Rebuilds the TV streams with or without the soundtrack when audio is toggled mid-mirror.</summary>
-    private async Task ReapplyAudioAsync()
-    {
-        Notice = AudioEnabled ? "Turning the sound on…" : "Turning the sound off…";
-        try
-        {
-            // The soundtrack is muxed into each TV's own stream, so reconnect the TVs to rebuild it.
-            foreach (var item in Receivers.Where(r => r.IsActive && r.Viewer is null).ToList())
-            {
-                await DisconnectAsync(item);
-                await ConnectAsync(item);
-            }
-            await _engine.RestartAsync(); // make sure the engine's audio capture matches, even if only a browser viewer is left.
-            if (Notice.StartsWith("Turning the sound", StringComparison.Ordinal)) Notice = "";
-        }
-        catch (Exception ex)
-        {
-            Notice = $"Couldn't change the sound: {ex.Message}";
-        }
-        OnReceiversChanged();
+        if (IsMirroring) _ = RebuildStreamsAsync(AudioEnabled ? "Turning the sound on…" : "Turning the sound off…", "Couldn't change the sound");
     }
 
     /// <summary>
@@ -223,34 +251,45 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private void ApplyLiveSettingChange(string what)
     {
         if (!IsMirroring) return;
-        _ = RebuildStreamsAsync(what);
+        _ = RebuildStreamsAsync($"Applying the new {what}…", $"Couldn't apply the new {what}");
     }
 
-    private async Task RebuildStreamsAsync(string what)
+    private async Task RebuildStreamsAsync(string progressNotice, string failurePrefix)
     {
-        Notice = $"Applying the new {what}…";
+        await _rebuildGate.WaitAsync().ConfigureAwait(true);
         try
         {
-            // Reconnect each TV so it gets a clean stream; browser viewers are covered by the engine restart below.
-            foreach (var item in Receivers.Where(r => r.IsActive && r.Viewer is null).ToList())
+            if (!IsMirroring || _discoveryCts.IsCancellationRequested) return;
+            Notice = progressNotice;
+            try
             {
-                await DisconnectAsync(item);
-                await ConnectAsync(item);
+                // Disconnect each TV first so it stops pulling the old timeline.
+                var tvs = Receivers.Where(r => r.IsActive && r.Viewer is null).ToList();
+                foreach (var item in tvs) await DisconnectAsync(item);
+
+                // If any browser viewers are still connected, restart the engine once in place for them;
+                // otherwise disconnecting all TVs already stopped the pipeline cleanly.
+                if (_engine.IsRunning) await _engine.RestartAsync(_discoveryCts.Token);
+
+                // Reconnect each TV once on the freshly configured pipeline.
+                foreach (var item in tvs) await ConnectAsync(item);
+
+                if (Notice == progressNotice) Notice = "";
             }
-            await _engine.RestartAsync();
-            if (Notice == $"Applying the new {what}…") Notice = "";
+            catch (Exception ex)
+            {
+                DiagnosticLog.Warn(failurePrefix, ex);
+                Notice = $"{failurePrefix}: {ex.Message}";
+            }
+            OnReceiversChanged();
         }
-        catch (Exception ex)
+        finally
         {
-            Notice = $"Couldn't apply the new {what}: {ex.Message}";
+            _rebuildGate.Release();
         }
-        OnReceiversChanged();
     }
 
     // ---- Live output controls: freeze, black/logo screen, lock mode, one-tap Start Service (Batch 1) ----
-
-    private readonly AppSettings _settings = new();
-    private bool _lockMode;
 
     public bool IsFrozen => _engine.Output == OutputMode.Frozen;
     public bool IsBlackScreen => _engine.Output == OutputMode.Black;
@@ -263,7 +302,17 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     };
 
     /// <summary>Keeps the screen from sleeping during a service, and reminds the user how to silence Windows pop-ups.</summary>
-    public bool LockMode { get => _lockMode; set { if (SetField(ref _lockMode, value)) ApplyLockMode(); } }
+    public bool LockMode
+    {
+        get => _lockMode;
+        set
+        {
+            if (!SetField(ref _lockMode, value)) return;
+            _settings.LockMode = value;
+            _settings.Save();
+            ApplyLockMode();
+        }
+    }
 
     public bool CanStartService => !_searching &&
         Receivers.Any(r => r.Viewer is null && _remembered.Contains(r.Receiver.Id) && r.State == ReceiverState.Ready);
@@ -347,24 +396,40 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public async Task InitializeAsync()
     {
         _host.Start();
-        ViewerUrl = _host.ViewerUrl.ToString();
-        QrCode = CreateQrCode(ViewerUrl);
+        UpdateViewerAddress();
 
-        var refresh = RefreshAsync();
+        var refresh = RefreshAsync(_discoveryCts.Token);
         _ffmpeg = FfmpegLocator.FindFfmpeg();
         if (_ffmpeg is null)
         {
             EncoderText = "Video encoder missing";
             Notice = "ffmpeg.exe wasn't found next to Dual Display. Reinstall the app to fix this.";
+            DiagnosticLog.Error("ffmpeg.exe was not found.");
         }
         else
         {
-            _codec = await FfmpegLocator.PickCodecAsync(_ffmpeg);
+            _codec = await FfmpegLocator.PickCodecAsync(_ffmpeg, _discoveryCts.Token);
             EncoderText = _codec is null ? "No working H.264 encoder" : $"Encoder: {FriendlyCodec(_codec)} · {FrameRate} fps";
-            if (_codec is null) Notice = "ffmpeg couldn't encode video on this PC.";
+            if (_codec is null)
+            {
+                Notice = "ffmpeg couldn't encode video on this PC.";
+                DiagnosticLog.Error($"No working H.264 codec found via {_ffmpeg}.");
+            }
+            else
+            {
+                DiagnosticLog.Info($"Selected video encoder '{_codec}' at {FrameRate} fps using {_ffmpeg}.");
+            }
         }
         await refresh;
         _discoveryLoop = Task.Run(() => DiscoverLoopAsync(_discoveryCts.Token));
+    }
+
+    private void UpdateViewerAddress()
+    {
+        var currentUrl = _host.ViewerUrl.ToString();
+        if (string.Equals(currentUrl, _viewerUrl, StringComparison.Ordinal)) return;
+        ViewerUrl = currentUrl;
+        QrCode = CreateQrCode(currentUrl);
     }
 
     /// <summary>
@@ -378,23 +443,29 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             try
             {
                 await Task.Delay(AutoDiscoverGap, cancellationToken).ConfigureAwait(false);
-                await _dispatcher.InvokeAsync(RefreshAsync).Task.Unwrap().ConfigureAwait(false);
+                await _dispatcher.InvokeAsync(() => RefreshAsync(cancellationToken)).Task.Unwrap().ConfigureAwait(false);
             }
             catch (OperationCanceledException) { return; }
-            catch (Exception) { /* a single failed scan is not worth stopping discovery over */ }
+            catch (Exception ex)
+            {
+                DiagnosticLog.Warn("Background discovery scan failed", ex);
+            }
         }
     }
 
     /// <summary>Searches for DLNA TVs and Chromecasts, and for AirPlay names used to label browser viewers.</summary>
-    public async Task RefreshAsync()
+    public async Task RefreshAsync(CancellationToken cancellationToken = default)
     {
-        if (_searching) return;
+        if (_searching || _discoveryCts.IsCancellationRequested) return;
+        UpdateViewerAddress();
         SetSearching(true);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_discoveryCts.Token, cancellationToken);
         try
         {
-            var dlna = _ssdp.DiscoverAsync(DiscoveryWindow);
-            var named = _mdns.DiscoverAsync(DiscoveryWindow);
-            await Task.WhenAll(dlna, named).ContinueWith(_ => { });
+            var dlna = _ssdp.DiscoverAsync(DiscoveryWindow, linked.Token);
+            var named = _mdns.DiscoverAsync(DiscoveryWindow, linked.Token);
+            await Task.WhenAll(dlna, named).ContinueWith(_ => { }, CancellationToken.None);
+            if (linked.IsCancellationRequested) return;
 
             if (named.IsCompletedSuccessfully)
             {
@@ -459,6 +530,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void AddViewer(BrowserViewer viewer)
     {
+        DiagnosticLog.Info($"Browser viewer joined: {viewer.Receiver}");
         Receivers.Add(new ReceiverItem(viewer.Receiver, viewer, ToggleAsync));
         OnReceiversChanged();
     }
@@ -467,6 +539,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         var item = Receivers.FirstOrDefault(r => r.Viewer == viewer);
         if (item is null) return;
+        DiagnosticLog.Info($"Browser viewer left: {viewer.Receiver}");
         Receivers.Remove(item);
         if (item.Sink is { } sink) await _engine.RemoveAsync(sink);
         OnReceiversChanged();
@@ -488,7 +561,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     /// <summary>Reconnects remembered TVs (e.g. the church's two) on their own as they're rediscovered.</summary>
     private void AutoReconnectRemembered()
     {
-        if (_ffmpeg is null || _codec is null) return;
+        if (_ffmpeg is null || _codec is null || _discoveryCts.IsCancellationRequested) return;
         foreach (var item in Receivers.ToList())
         {
             if (Receivers.Count(r => r.IsActive) >= MaxScreens) break;
@@ -512,16 +585,19 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
         item.SetConnecting();
         OnReceiversChanged();
-        var sink = BuildSink(item, item.Receiver);
+        var receiver = _latestReceivers.GetValueOrDefault(item.Receiver.Id) ?? item.Receiver;
+        var sink = BuildSink(item, receiver);
         try
         {
-            await Task.Run(() => _engine.AddAsync(sink));
+            await Task.Run(() => _engine.AddAsync(sink, _discoveryCts.Token), _discoveryCts.Token);
             item.Sink = sink;
             item.SetMirroring();
+            DiagnosticLog.Info($"Connected to receiver: {receiver}");
             if (item.Viewer is null) _remembered.Remember(item.Receiver.Id); // Reconnect this TV automatically next time.
         }
         catch (Exception ex)
         {
+            DiagnosticLog.Warn($"Failed to connect to {receiver}", ex);
             await sink.DisposeAsync();
             item.SetFailed(FriendlyError(item, ex));
         }
@@ -539,8 +615,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     /// </summary>
     private void StartReconnect(ReceiverItem item, string reason)
     {
-        if (item.Viewer is not null || _reconnects.ContainsKey(item)) return;
-        var cts = new CancellationTokenSource();
+        if (item.Viewer is not null || _reconnects.ContainsKey(item) || _discoveryCts.IsCancellationRequested) return;
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(_discoveryCts.Token);
         _reconnects[item] = cts;
         item.SetReconnecting(reason);
         OnReceiversChanged();
@@ -564,9 +640,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 var sink = BuildSink(item, receiver);
                 try
                 {
-                    await Task.Run(() => _engine.AddAsync(sink), cancellationToken);
+                    await Task.Run(() => _engine.AddAsync(sink, cancellationToken), cancellationToken);
                     item.Sink = sink;
                     item.SetMirroring();
+                    DiagnosticLog.Info($"Reconnected to receiver: {receiver}");
                     OnReceiversChanged();
                     return;
                 }
@@ -579,7 +656,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         catch (OperationCanceledException) { /* user disconnected or app closing */ }
         finally
         {
-            _reconnects.Remove(item);
+            if (_reconnects.Remove(item, out var cts)) cts.Dispose();
         }
     }
 
@@ -597,6 +674,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         {
             item.Sink = null;
             await Task.Run(() => _engine.RemoveAsync(sink));
+            DiagnosticLog.Info($"Disconnected receiver: {item.Receiver}");
         }
         item.SetReady();
     }
@@ -612,6 +690,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         var item = Receivers.FirstOrDefault(r => r.Sink == sink);
         if (item is null) return;
         item.Sink = null;
+        DiagnosticLog.Warn($"Receiver stream dropped ({item.Receiver})", ex);
 
         // A TV that dropped mid-stream gets retried automatically; a closed browser page stays as a failure.
         if (item.Viewer is null)
@@ -631,7 +710,6 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         // When nothing is mirroring any more, drop back to live so the next session doesn't start frozen or black.
         if (!IsMirroring && _engine.Output != OutputMode.Live) { _engine.GoLive(); OnOutputChanged(); }
         OnPropertyChanged(nameof(HasReceivers));
-        OnPropertyChanged(nameof(CanChangeSettings));
         OnPropertyChanged(nameof(Headline));
         OnPropertyChanged(nameof(Subhead));
         OnPropertyChanged(nameof(EmptyText));
@@ -642,14 +720,19 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(CanStartService));
     }
 
-    private IScreenCapture CreateCapture() => SelectedTarget?.Window is { } window
-        ? new WindowCapture(window.Handle, FrameRate)
-        : new DesktopDuplicationCapture(SelectedTarget?.Display, FrameRate);
+    private IScreenCapture CreateCapture() =>
+        SelectedTarget?.Window is { } window && OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18362)
+            ? new WindowCapture(window.Handle, FrameRate)
+            : new DesktopDuplicationCapture(SelectedTarget?.Display, FrameRate);
 
     private IVideoEncoder CreateEncoder()
     {
         var encoder = new FfmpegEncoder(_ffmpeg!, _codec!, FrameRate, SelectedQuality.BitrateKbps);
-        encoder.Failed += message => Ui(() => Notice = $"The video encoder stopped: {message}");
+        encoder.Failed += message =>
+        {
+            DiagnosticLog.Error($"Video encoder failed ({_codec}): {message}");
+            Ui(() => Notice = $"The video encoder stopped: {message}");
+        };
         return encoder;
     }
 
@@ -657,14 +740,22 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         var capture = new SystemAudioCapture();
         // If the PC's sound can't be captured, say so instead of silently sending a silent track.
-        capture.Failed += message => Ui(() => Notice = $"Sound isn't being sent: {message}");
+        capture.Failed += message =>
+        {
+            DiagnosticLog.Warn($"Audio capture unavailable: {message}");
+            Ui(() => Notice = $"Sound isn't being sent: {message}");
+        };
         return capture;
     }
 
     private IAudioEncoder CreateAudioEncoder()
     {
         var encoder = new FfmpegAacEncoder(_ffmpeg!);
-        encoder.Failed += message => Ui(() => Notice = $"The audio encoder stopped: {message}");
+        encoder.Failed += message =>
+        {
+            DiagnosticLog.Error($"Audio encoder failed: {message}");
+            Ui(() => Notice = $"The audio encoder stopped: {message}");
+        };
         return encoder;
     }
 
@@ -672,9 +763,14 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private void OnFrameCaptured(CapturedFrame frame)
     {
         // Track the live size so the black/logo screen is built to match whatever source (screen or window) is sharing.
-        if (!frame.Pixels.IsEmpty) { _captureWidth = frame.Width; _captureHeight = frame.Height; }
+        if (!frame.Pixels.IsEmpty && frame.Width > 0 && frame.Height > 0)
+        {
+            _captureWidth = frame.Width;
+            _captureHeight = frame.Height;
+        }
         var now = DateTime.UtcNow;
-        if (now - _lastPreview < PreviewInterval || frame.Pixels.IsEmpty) return;
+        if (now - _lastPreview < PreviewInterval || frame.Pixels.IsEmpty || frame.Width <= 0 || frame.Height <= 0) return;
+        if (Interlocked.CompareExchange(ref _previewBusy, 1, 0) != 0) return; // UI is still painting the previous preview frame
         _lastPreview = now;
 
         var width = Math.Min(PreviewWidth, frame.Width);
@@ -693,12 +789,19 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
         Ui(() =>
         {
-            if (_preview is null || _preview.PixelWidth != width || _preview.PixelHeight != height)
+            try
             {
-                _preview = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgr32, null);
-                OnPropertyChanged(nameof(Preview));
+                if (_preview is null || _preview.PixelWidth != width || _preview.PixelHeight != height)
+                {
+                    _preview = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgr32, null);
+                    OnPropertyChanged(nameof(Preview));
+                }
+                _preview.WritePixels(new Int32Rect(0, 0, width, height), small, width * 4, 0);
             }
-            _preview.WritePixels(new Int32Rect(0, 0, width, height), small, width * 4, 0);
+            finally
+            {
+                Interlocked.Exchange(ref _previewBusy, 0);
+            }
         });
     }
 
@@ -711,12 +814,21 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             var displays = DesktopDuplicationCapture.ListDisplays();
             for (var i = 0; i < displays.Count; i++) targets.Add(ShareTarget.ForDisplay(displays[i], i + 1));
         }
-        catch (Exception) { /* no displays listed is better than crashing the picker */ }
-
-        if (WindowCapture.IsSupported)
+        catch (Exception ex)
         {
-            try { foreach (var window in WindowCapture.ListWindows()) targets.Add(ShareTarget.ForWindow(window)); }
-            catch (Exception) { /* a window that can't be listed just won't be offered */ }
+            DiagnosticLog.Warn("Could not enumerate displays", ex);
+        }
+
+        if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18362) && WindowCapture.IsSupported)
+        {
+            try
+            {
+                foreach (var window in WindowCapture.ListWindows()) targets.Add(ShareTarget.ForWindow(window));
+            }
+            catch (Exception ex)
+            {
+                DiagnosticLog.Warn("Could not enumerate windows", ex);
+            }
         }
         return targets;
     }
@@ -778,9 +890,17 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _discoveryCts.Cancel();
         foreach (var item in _reconnects.Keys.ToList()) CancelReconnect(item);
         DisplayAwake.KeepAwake(false);
-        if (_discoveryLoop is not null) await _discoveryLoop.ConfigureAwait(false);
-        await _engine.DisposeAsync();
-        await _host.DisposeAsync();
+
+        // Stop mirroring and close encoders/receivers FIRST so a running discovery scan never delays Chromecast/DLNA STOP.
+        await _engine.DisposeAsync().ConfigureAwait(false);
+        await _host.DisposeAsync().ConfigureAwait(false);
+
+        if (_discoveryLoop is not null)
+        {
+            try { await _discoveryLoop.ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+        }
+        _rebuildGate.Dispose();
         _discoveryCts.Dispose();
         _ssdp.Dispose();
         _http.Dispose();

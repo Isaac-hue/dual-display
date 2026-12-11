@@ -59,9 +59,11 @@ internal static class WebSocketFrames
         {
             var ext = new byte[8];
             if (!await ReadExactlyAsync(stream, ext, cancellationToken).ConfigureAwait(false)) return null;
-            length = (long)BinaryPrimitives.ReadUInt64BigEndian(ext);
+            var rawLength = BinaryPrimitives.ReadUInt64BigEndian(ext);
+            if (rawLength > (1 << 20)) return null;
+            length = (long)rawLength;
         }
-        if (length > 1 << 20) return null; // Viewers only send small control messages.
+        if (length is < 0 or > (1 << 20)) return null; // Viewers only send small control messages.
 
         var mask = new byte[4];
         if (masked && !await ReadExactlyAsync(stream, mask, cancellationToken).ConfigureAwait(false)) return null;

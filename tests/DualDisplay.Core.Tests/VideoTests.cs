@@ -100,4 +100,63 @@ public class VideoTests
             File.Delete(path);
         }
     }
+
+    [RequiresFfmpegFact]
+    public void Encoder_HandlesOddWindowDimensions_ByPaddingToEvenSize()
+    {
+        var packets = new List<EncodedPacket>();
+        using (var encoder = new FfmpegEncoder(FfmpegLocator.FindFfmpeg()!, "libx264"))
+        {
+            encoder.PacketReady += p => { lock (packets) packets.Add(p); };
+            for (var i = 0; i < 15; i++) encoder.Submit(TestMedia.Frame(i, width: 321, height: 241));
+        }
+
+        Assert.Equal(15, packets.Count);
+        Assert.True(packets[0].IsKeyFrame);
+        Assert.All(packets, p =>
+        {
+            Assert.Equal(322, p.Width);
+            Assert.Equal(242, p.Height);
+        });
+
+        var muxer = new TsMuxer();
+        var path = Path.Combine(Path.GetTempPath(), $"dualdisplay-odd-{Guid.NewGuid():N}.ts");
+        try
+        {
+            using (var file = File.Create(path))
+                foreach (var p in packets) file.Write(muxer.Mux(p));
+
+            Assert.Equal("h264,322,242,15", TestMedia.Probe(path));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [RequiresFfmpegFact]
+    public void Encoder_RestartsAutomatically_WhenFrameResolutionChanges()
+    {
+        var packets = new List<EncodedPacket>();
+        using (var encoder = new FfmpegEncoder(FfmpegLocator.FindFfmpeg()!, "libx264"))
+        {
+            encoder.PacketReady += p => { lock (packets) packets.Add(p); };
+            for (var i = 0; i < 10; i++) encoder.Submit(TestMedia.Frame(i, width: 320, height: 240));
+            for (var i = 10; i < 20; i++) encoder.Submit(TestMedia.Frame(i, width: 480, height: 360));
+        }
+
+        Assert.Equal(20, packets.Count);
+        Assert.All(packets.Take(10), p => Assert.Equal((320, 240), (p.Width, p.Height)));
+        Assert.All(packets.Skip(10), p => Assert.Equal((480, 360), (p.Width, p.Height)));
+        Assert.True(packets[10].IsKeyFrame, "first packet at the new resolution must be a keyframe");
+        Assert.True(packets.Zip(packets.Skip(1)).All(p => p.Second.Timestamp > p.First.Timestamp), "timestamps must stay strictly monotonic");
+    }
+
+    [RequiresFfmpegFact]
+    public async Task FfmpegLocator_PicksWorkingCodecWithLowLatencyFlags()
+    {
+        var codec = await FfmpegLocator.PickCodecAsync(FfmpegLocator.FindFfmpeg()!);
+        Assert.NotNull(codec);
+        Assert.Contains(codec!, FfmpegLocator.PreferredCodecs);
+    }
 }

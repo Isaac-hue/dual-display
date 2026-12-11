@@ -137,6 +137,50 @@ public class CastTests
         });
     }
 
+    [Fact]
+    public void CastMessage_RejectsTruncatedPayloadsAndSkipsFixedWidthFields()
+    {
+        // Truncated varint (continuation bit set, no following byte).
+        Assert.Throws<InvalidDataException>(() => CastMessage.Decode([0x80]));
+
+        // Length-delimited field claiming 50 bytes when only 2 remain.
+        Assert.Throws<InvalidDataException>(() => CastMessage.Decode([0x12, 50, (byte)'a', (byte)'b']));
+
+        // Unknown 32-bit fixed field (field 15, wire type 5 → 0x7D) followed by source_id="ok".
+        byte[] withUnknownFixed32 = [0x7D, 1, 2, 3, 4, 0x12, 0x02, (byte)'o', (byte)'k'];
+        Assert.Equal("ok", CastMessage.Decode(withUnknownFixed32).SourceId);
+    }
+
+    [Fact]
+    public async Task CastChannel_ClosesWithTimeout_WhenDeviceStopsAnsweringHeartbeats()
+    {
+        // FakeCastDevice never answers PING with PONG, so a short heartbeat window triggers timeout detection.
+        await using var device = new FakeCastDevice();
+        var closedError = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var channel = await CastChannel.ConnectAsync(
+            "127.0.0.1",
+            device.Port,
+            pingInterval: TimeSpan.FromMilliseconds(40),
+            heartbeatTimeout: TimeSpan.FromMilliseconds(90),
+            CancellationToken.None);
+        channel.Closed += ex => closedError.TrySetResult(ex);
+
+        var error = await closedError.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsType<TimeoutException>(error);
+    }
+
+    [Fact]
+    public async Task Hls_StartsNewSegmentImmediately_WhenResolutionChanges()
+    {
+        await using var server = new HlsServer(IPAddress.Loopback);
+        server.Add(new EncodedPacket(new byte[] { 0, 0, 0, 1, 0x65 }, TimeSpan.FromMilliseconds(0), IsKeyFrame: true, Width: 320, Height: 240));
+        // Only 100 ms later (< MinSegmentDuration = 450 ms), but resolution changed → closes first segment immediately.
+        server.Add(new EncodedPacket(new byte[] { 0, 0, 0, 1, 0x65 }, TimeSpan.FromMilliseconds(100), IsKeyFrame: true, Width: 640, Height: 480));
+
+        Assert.Equal(1, server.SegmentCount);
+    }
+
     /// <summary>Speaks just enough Cast V2 over TLS to stand in for a Chromecast.</summary>
     private sealed class FakeCastDevice : IAsyncDisposable
     {

@@ -283,6 +283,110 @@ public class BrowserTests
         }
         return (texts, binaries);
     }
+
+    [Fact]
+    public async Task WebSocketFrames_RejectsOverflowing64BitPayloadLength()
+    {
+        // FIN + binary opcode (0x82), masked + 64-bit extended length (0xFF), followed by 0x8000_0000_0000_0010
+        // which overflows to a negative signed long if unchecked.
+        byte[] malicious = [0x82, 0xFF, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 1, 2, 3, 4];
+        using var stream = new MemoryStream(malicious);
+
+        var frame = await WebSocketFrames.ReadAsync(stream, CancellationToken.None);
+        Assert.Null(frame);
+    }
+
+    [Fact]
+    public async Task HttpHeaderReader_PreservesPipelinedRequestsAndTrailingBytes()
+    {
+        var bytes = Encoding.ASCII.GetBytes(
+            "GET /live.m3u8 HTTP/1.1\r\nHost: localhost\r\n\r\n" +
+            "GET /seg0.ts HTTP/1.1\r\nHost: localhost\r\n\r\n" +
+            "TAIL");
+        using var stream = new MemoryStream(bytes);
+        var reader = new HttpHeaderReader(stream);
+
+        var first = await reader.ReadAsync(CancellationToken.None);
+        var second = await reader.ReadAsync(CancellationToken.None);
+        Assert.Equal("/live.m3u8", first?.Path);
+        Assert.Equal("/seg0.ts", second?.Path);
+
+        using var tailReader = new StreamReader(reader.AsStream(), Encoding.ASCII);
+        Assert.Equal("TAIL", await tailReader.ReadToEndAsync());
+    }
+
+    [RequiresFfmpegFact]
+    public async Task Viewer_ReinitsAutomatically_WhenResolutionChangesMidStream()
+    {
+        await using var host = new BrowserReceiverHost(IPAddress.Loopback, 0);
+        host.Start();
+        var joined = new TaskCompletionSource<BrowserViewer>();
+        host.ViewerJoined += v => joined.TrySetResult(v);
+
+        using var socket = new ClientWebSocket();
+        await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{host.Port}/ws"), CancellationToken.None);
+        var viewer = await joined.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var packets = new List<EncodedPacket>();
+        using (var encoder = new FfmpegEncoder(FfmpegLocator.FindFfmpeg()!, "libx264"))
+        {
+            encoder.PacketReady += p => { lock (packets) packets.Add(p); };
+            for (var i = 0; i < 10; i++) encoder.Submit(TestMedia.Frame(i, width: 320, height: 240));
+            for (var i = 10; i < 20; i++) encoder.Submit(TestMedia.Frame(i, width: 480, height: 360));
+        }
+
+        var sink = new BrowserSink(viewer);
+        await sink.ConnectAsync(CancellationToken.None);
+        foreach (var p in packets) await sink.SendAsync(p, CancellationToken.None);
+
+        var (texts, frames) = await DrainAsync(socket, TimeSpan.FromSeconds(5));
+        Assert.Equal(2, texts.Count(t => t.Contains("\"config\"")));
+
+        var inits = frames.Select((f, i) => (f, i)).Where(x => x.f[0] == 0).Select(x => x.i).ToList();
+        Assert.Equal(2, inits.Count);
+
+        var resizedStream = frames.Skip(inits[1]).Where(f => f[0] is 0 or 1);
+        var path = Path.Combine(Path.GetTempPath(), $"dualdisplay-resized-{Guid.NewGuid():N}.mp4");
+        try
+        {
+            await File.WriteAllBytesAsync(path, resizedStream.SelectMany(f => f.Skip(1)).ToArray());
+            Assert.Equal("h264,480,360,10", TestMedia.Probe(path));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [RequiresFfmpegFact]
+    public async Task AudioBeforeFirstVideoKeyframe_IsSkippedRatherThanClampedToZero()
+    {
+        await using var host = new BrowserReceiverHost(IPAddress.Loopback, 0);
+        host.Start();
+        var joined = new TaskCompletionSource<BrowserViewer>();
+        host.ViewerJoined += v => joined.TrySetResult(v);
+
+        using var socket = new ClientWebSocket();
+        await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{host.Port}/ws"), CancellationToken.None);
+        var viewer = await joined.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var videoOffset = TimeSpan.FromMilliseconds(500);
+        var video = TestMedia.EncodeFrames(10).Select(v => v with { Timestamp = v.Timestamp + videoOffset }).ToList();
+        var audio = TestMedia.EncodeAudio(seconds: 0.8, sampleRate: 48000); // spans 0..800 ms (some < 500 ms, some >= 500 ms)
+
+        var sink = new BrowserSink(viewer);
+        await sink.ConnectAsync(CancellationToken.None);
+        foreach (var v in video) await sink.SendAsync(v, CancellationToken.None);
+        foreach (var a in audio) await sink.SendAudioAsync(a, CancellationToken.None);
+
+        var (_, frames) = await DrainAsync(socket, TimeSpan.FromSeconds(5));
+        var audioFragments = frames.Where(f => f[0] == 3).ToList();
+        Assert.NotEmpty(audioFragments);
+
+        // No two audio fragments should be stacked at tfdt == 0; timestamps must strictly advance.
+        var times = audioFragments.Select(ReadTfdtBaseTime).ToList();
+        Assert.True(times.Zip(times.Skip(1)).All(pair => pair.Second > pair.First));
+    }
 }
 
 public class Fmp4MuxerTests
