@@ -25,7 +25,8 @@ public sealed class SystemAudioCapture : IAudioCapture
     private const double MaxBufferSeconds = 1.0;
 
     private readonly object _lock = new();
-    private readonly List<byte> _buffer = [];
+    private byte[] _ring = [];
+    private int _ringHead, _ringCount;
     private WasapiLoopbackCapture? _capture;
     private WaveFormat? _format;
     private bool _sourceIsFloat;
@@ -70,6 +71,12 @@ public sealed class SystemAudioCapture : IAudioCapture
         }
 
         FormatDescription = $"{_sampleRate / 1000.0:0.#} kHz {(_channels == 1 ? "mono" : _channels == 2 ? "stereo" : $"{_channels}ch")}";
+        lock (_lock)
+        {
+            _ring = new byte[Math.Max(4096, (int)(_sampleRate * _channels * 2 * MaxBufferSeconds))];
+            _ringHead = 0;
+            _ringCount = 0;
+        }
 
         _capture.DataAvailable += OnData;
         _capture.RecordingStopped += OnRecordingStopped;
@@ -103,9 +110,31 @@ public sealed class SystemAudioCapture : IAudioCapture
 
         lock (_lock)
         {
-            _buffer.AddRange(pcm);
-            var cap = (int)(_sampleRate * _channels * 2 * MaxBufferSeconds);
-            if (_buffer.Count > cap) _buffer.RemoveRange(0, _buffer.Count - cap);
+            if (_ring.Length == 0) return;
+            var source = pcm.AsSpan();
+            // If incoming chunk is larger than the whole ring, keep only the newest tail.
+            if (source.Length >= _ring.Length)
+            {
+                source[^_ring.Length..].CopyTo(_ring);
+                _ringHead = 0;
+                _ringCount = _ring.Length;
+                return;
+            }
+
+            // Drop oldest bytes if writing would overflow capacity.
+            var overflow = _ringCount + source.Length - _ring.Length;
+            if (overflow > 0)
+            {
+                _ringHead = (_ringHead + overflow) % _ring.Length;
+                _ringCount -= overflow;
+            }
+
+            var writePos = (_ringHead + _ringCount) % _ring.Length;
+            var firstPart = Math.Min(source.Length, _ring.Length - writePos);
+            source[..firstPart].CopyTo(_ring.AsSpan(writePos, firstPart));
+            if (firstPart < source.Length)
+                source[firstPart..].CopyTo(_ring.AsSpan(0, source.Length - firstPart));
+            _ringCount += source.Length;
         }
     }
 
@@ -129,11 +158,15 @@ public sealed class SystemAudioCapture : IAudioCapture
             var outBuffer = new byte[need]; // anything not filled from the buffer stays zero = silence
             lock (_lock)
             {
-                var take = Math.Min(need, _buffer.Count);
+                var take = Math.Min(need, _ringCount);
                 if (take > 0)
                 {
-                    _buffer.CopyTo(0, outBuffer, 0, take);
-                    _buffer.RemoveRange(0, take);
+                    var firstPart = Math.Min(take, _ring.Length - _ringHead);
+                    Array.Copy(_ring, _ringHead, outBuffer, 0, firstPart);
+                    if (firstPart < take)
+                        Array.Copy(_ring, 0, outBuffer, firstPart, take - firstPart);
+                    _ringHead = (_ringHead + take) % _ring.Length;
+                    _ringCount -= take;
                 }
             }
 
@@ -200,7 +233,11 @@ public sealed class SystemAudioCapture : IAudioCapture
             _capture.Dispose();
             _capture = null;
         }
-        lock (_lock) _buffer.Clear();
+        lock (_lock)
+        {
+            _ringHead = 0;
+            _ringCount = 0;
+        }
     }
 
     public void Dispose() => Stop();

@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using DualDisplay.Core.Dlna;
+using DualDisplay.Core.Pipeline;
 using DualDisplay.Core.Receivers;
 using Xunit;
 
@@ -109,6 +110,31 @@ public class DlnaTests
         {
             File.Delete(path);
         }
+    }
+
+    [Fact]
+    public async Task Sink_FailsAfterIdleTimeout_WhenTvStopsPullingStream()
+    {
+        await using var tv = new FakeDlnaTv();
+        var receiver = new Receiver("uuid:fake", "Fake TV", ReceiverProtocol.Dlna, IPAddress.Loopback, tv.Port, tv.DescriptionUrl);
+        using var http = new HttpClient();
+        await using var sink = new DlnaSink(receiver, http) { IdleTimeout = TimeSpan.FromMilliseconds(120) };
+
+        await sink.ConnectAsync(CancellationToken.None);
+
+        // Connect briefly like a TV, then hang up.
+        using (var client = new TcpClient())
+        {
+            await client.ConnectAsync(IPAddress.Loopback, sink.StreamUrl!.Port);
+            var stream = client.GetStream();
+            await stream.WriteAsync(Encoding.ASCII.GetBytes($"GET {LiveStreamServer.StreamPath} HTTP/1.1\r\nHost: x\r\n\r\n"));
+            _ = await ReadUntilAsync(stream, "\r\n\r\n");
+        }
+
+        // Wait past IdleTimeout with zero connected clients: SendAsync must fail so auto-reconnect triggers.
+        await Task.Delay(220);
+        await Assert.ThrowsAsync<IOException>(async () =>
+            await sink.SendAsync(new EncodedPacket(new byte[] { 0, 0, 0, 1, 0x65 }, TimeSpan.Zero, IsKeyFrame: true), CancellationToken.None));
     }
 
     private static async Task<string> ReadUntilAsync(NetworkStream stream, string marker)

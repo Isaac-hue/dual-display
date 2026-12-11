@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.Json;
+using DualDisplay.Core.Diagnostics;
 
 namespace DualDisplay.App;
 
@@ -51,7 +52,7 @@ public sealed class RememberedReceivers
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
-            // A missing or corrupt file just means nothing is remembered yet.
+            DiagnosticLog.Warn("Could not read remembered.json; starting empty", ex);
         }
         return new HashSet<string>(StringComparer.Ordinal);
     }
@@ -60,12 +61,15 @@ public sealed class RememberedReceivers
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-            File.WriteAllText(_path, JsonSerializer.Serialize(_ids.ToArray()));
+            var directory = Path.GetDirectoryName(_path)!;
+            Directory.CreateDirectory(directory);
+            var temp = Path.Combine(directory, $".remembered.{Guid.NewGuid():N}.tmp");
+            File.WriteAllText(temp, JsonSerializer.Serialize(_ids.ToArray()));
+            File.Move(temp, _path, overwrite: true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Not being able to persist is not worth interrupting mirroring over.
+            DiagnosticLog.Warn("Could not save remembered.json", ex);
         }
     }
 }

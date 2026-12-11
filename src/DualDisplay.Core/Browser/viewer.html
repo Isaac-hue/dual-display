@@ -55,10 +55,11 @@ const MediaSourceType = window.ManagedMediaSource || window.MediaSource;
 
 let socket = null;
 let mediaSource = null;
+let objectUrl = null;
 let soundOn = false; // the viewer has tapped to allow sound; remembered so a quality change doesn't re-mute
 const tracks = {
-  video: { mime: null, buffer: null, pending: [] },
-  audio: { mime: null, buffer: null, pending: [] },
+  video: { mime: null, buffer: null, init: null, pending: [] },
+  audio: { mime: null, buffer: null, init: null, pending: [] },
 };
 
 function setState(state, text) {
@@ -76,7 +77,8 @@ if (!MediaSourceType) {
 
 function connect() {
   setState("connecting", "Connecting to your PC…");
-  socket = new WebSocket(`ws://${location.host}/ws`);
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  socket = new WebSocket(`${scheme}://${location.host}/ws`);
   socket.binaryType = "arraybuffer";
   socket.onopen = () => setState("ready", "Ready");
   socket.onmessage = onMessage;
@@ -97,8 +99,12 @@ function onMessage(event) {
     return;
   }
   const bytes = new Uint8Array(event.data);
-  const track = bytes[0] === 2 || bytes[0] === 3 ? tracks.audio : tracks.video;
-  track.pending.push(bytes.subarray(1));
+  if (bytes.length < 2) return;
+  const kind = bytes[0];
+  const track = kind === 2 || kind === 3 ? tracks.audio : tracks.video;
+  const payload = bytes.subarray(1);
+  if (kind === 0 || kind === 2) track.init = payload;
+  else track.pending.push(payload);
   appendNext(track);
 }
 
@@ -114,7 +120,8 @@ function startPlayback(mime) {
   tracks.video.mime = mime;
   mediaSource = new MediaSourceType();
   video.disableRemotePlayback = true; // required for ManagedMediaSource on iPhone and iPad
-  video.src = URL.createObjectURL(mediaSource);
+  objectUrl = URL.createObjectURL(mediaSource);
+  video.src = objectUrl;
   mediaSource.addEventListener("sourceopen", () => {
     addTrackBuffer(tracks.video);
     if (tracks.audio.mime) addTrackBuffer(tracks.audio);
@@ -142,21 +149,36 @@ function addTrackBuffer(track) {
 }
 
 function stopPlayback() {
-  for (const track of [tracks.video, tracks.audio]) { track.pending = []; track.buffer = null; track.mime = null; }
+  for (const track of [tracks.video, tracks.audio]) {
+    track.init = null;
+    track.pending = [];
+    track.buffer = null;
+    track.mime = null;
+  }
   body.classList.remove("has-audio", "muted-audio");
   if (mediaSource) {
     video.removeAttribute("src");
     video.load();
     mediaSource = null;
   }
+  if (objectUrl) {
+    URL.revokeObjectURL(objectUrl);
+    objectUrl = null;
+  }
 }
 
 function appendNext(track) {
   const buffer = track.buffer;
-  if (!buffer || buffer.updating || track.pending.length === 0) return;
-  // Init segment first, then fragments in order. If the browser falls far behind, drop fragments:
-  // the PC sends a fresh keyframe every second, and the live-edge check below jumps forward.
-  if (track.pending.length > 90) track.pending.splice(1, track.pending.length - 30);
+  if (!buffer || buffer.updating) return;
+  if (track.init) {
+    const init = track.init;
+    track.init = null;
+    try { buffer.appendBuffer(init); } catch (e) {}
+    return;
+  }
+  if (track.pending.length === 0) return;
+  // Never drop the init segment (handled above); if fragments pile up, keep only the newest ~0.5 s tail.
+  if (track.pending.length > 90) track.pending.splice(0, track.pending.length - 30);
   try {
     buffer.appendBuffer(track.pending.shift());
   } catch (e) {
@@ -167,8 +189,12 @@ function appendNext(track) {
 // Stay at the live edge: TVs and browsers like to build up a buffer, which would show up as delay.
 setInterval(() => {
   if (!tracks.video.buffer || video.buffered.length === 0) return;
-  const end = video.buffered.end(video.buffered.length - 1);
+  let end = video.buffered.end(video.buffered.length - 1);
   const start = video.buffered.start(video.buffered.length - 1);
+  if (tracks.audio.buffer && tracks.audio.buffer.buffered.length > 0) {
+    const audioEnd = tracks.audio.buffer.buffered.end(tracks.audio.buffer.buffered.length - 1);
+    end = Math.min(end, audioEnd);
+  }
   if (end - video.currentTime > 0.5 || video.currentTime < start) video.currentTime = Math.max(start, end - 0.1);
   if (video.paused) video.play().catch(() => {});
   if (video.readyState >= 2 && !body.classList.contains("playing")) setState("playing", "Mirroring");
@@ -180,7 +206,7 @@ function trimBuffer(track, keepSeconds) {
   const buffer = track.buffer;
   if (!buffer || buffer.updating || buffer.buffered.length === 0) return;
   const cutoff = video.currentTime - keepSeconds;
-  if (cutoff - buffer.buffered.start(0) > 5) buffer.remove(0, cutoff);
+  if (cutoff > 0 && cutoff - buffer.buffered.start(0) > 5) buffer.remove(0, cutoff);
 }
 
 function goFullScreen() {

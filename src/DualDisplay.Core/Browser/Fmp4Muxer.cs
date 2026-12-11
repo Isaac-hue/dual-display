@@ -105,26 +105,7 @@ public sealed class Fmp4Muxer
         var data = sample.ToArray();
 
         var sequence = ++_sequence;
-        byte[] BuildMoof(int dataOffset) => Box("moof", m =>
-        {
-            m.Bytes(FullBox("mfhd", 0, 0, b => b.U32(sequence)));
-            m.Bytes(Box("traf", t =>
-            {
-                t.Bytes(FullBox("tfhd", 0, 0x020000, b => b.U32(1))); // default-base-is-moof
-                t.Bytes(FullBox("tfdt", 1, 0, b => b.U64((ulong)decodeTime)));
-                t.Bytes(FullBox("trun", 0, 0x000701, b =>
-                {
-                    b.U32(1);
-                    b.U32((uint)dataOffset);
-                    b.U32(duration);
-                    b.U32((uint)data.Length);
-                    b.U32(isKeyFrame ? 0x02000000u : 0x01010000u); // sync sample / depends on others, non-sync
-                }));
-            }));
-        });
-
-        var moof = BuildMoof(0);
-        moof = BuildMoof(moof.Length + 8); // data starts right after the mdat header
+        var moof = BuildSingleSampleMoof(sequence, (ulong)decodeTime, duration, (uint)data.Length, isKeyFrame ? 0x02000000u : 0x01010000u);
         var mdat = Box("mdat", w => w.Bytes(data));
         return [.. moof, .. mdat];
     }
@@ -206,30 +187,38 @@ public sealed class Fmp4Muxer
     /// <param name="duration">Frame length in sample-rate units (1024 for AAC-LC).</param>
     public byte[] AudioFragment(ReadOnlySpan<byte> rawAac, long decodeTime, uint duration)
     {
-        var data = rawAac.ToArray();
+        var data = rawAac;
         var sequence = ++_audioSequence;
-        byte[] BuildMoof(int dataOffset) => Box("moof", m =>
+        var moof = BuildSingleSampleMoof(sequence, (ulong)decodeTime, duration, (uint)data.Length, 0x02000000u); // every AAC frame is a sync sample
+        var mdat = new byte[8 + data.Length];
+        BinaryPrimitives.WriteUInt32BigEndian(mdat.AsSpan(0, 4), (uint)mdat.Length);
+        Encoding.ASCII.GetBytes("mdat", mdat.AsSpan(4, 4));
+        data.CopyTo(mdat.AsSpan(8));
+        return [.. moof, .. mdat];
+    }
+
+    private static byte[] BuildSingleSampleMoof(uint sequence, ulong decodeTime, uint duration, uint sampleLength, uint sampleFlags)
+    {
+        var moof = Box("moof", m =>
         {
             m.Bytes(FullBox("mfhd", 0, 0, b => b.U32(sequence)));
             m.Bytes(Box("traf", t =>
             {
                 t.Bytes(FullBox("tfhd", 0, 0x020000, b => b.U32(1))); // default-base-is-moof
-                t.Bytes(FullBox("tfdt", 1, 0, b => b.U64((ulong)decodeTime)));
+                t.Bytes(FullBox("tfdt", 1, 0, b => b.U64(decodeTime)));
                 t.Bytes(FullBox("trun", 0, 0x000701, b =>
                 {
                     b.U32(1);
-                    b.U32((uint)dataOffset);
+                    b.U32(0); // patched below once moof.Length is known
                     b.U32(duration);
-                    b.U32((uint)data.Length);
-                    b.U32(0x02000000u); // every AAC frame is a sync sample
+                    b.U32(sampleLength);
+                    b.U32(sampleFlags);
                 }));
             }));
         });
-
-        var moof = BuildMoof(0);
-        moof = BuildMoof(moof.Length + 8);
-        var mdat = Box("mdat", w => w.Bytes(data));
-        return [.. moof, .. mdat];
+        // data_offset sits 16 bytes from the end of trun (and moof), pointing right past the 8-byte mdat header.
+        BinaryPrimitives.WriteUInt32BigEndian(moof.AsSpan(moof.Length - 16, 4), (uint)(moof.Length + 8));
+        return moof;
     }
 
     /// <summary>Splits Annex B data into NAL units (without start codes).</summary>

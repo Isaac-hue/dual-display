@@ -44,6 +44,7 @@ public sealed class HlsServer : IAsyncDisposable
     private readonly object _lock = new();
     private MemoryStream? _current;
     private TimeSpan _currentStart;
+    private int _currentWidth, _currentHeight;
     private long _nextSequence;
     private Task? _acceptLoop;
 
@@ -67,16 +68,20 @@ public sealed class HlsServer : IAsyncDisposable
         _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
     }
 
-    /// <summary>Adds one access unit. A keyframe a second or so into the current segment starts the next one.</summary>
+    /// <summary>Adds one access unit. A keyframe half a second into the current segment (or after a resolution change) starts the next one.</summary>
     public void Add(EncodedPacket packet)
     {
         lock (_lock)
         {
-            if (packet.IsKeyFrame && (_current is null || packet.Timestamp - _currentStart >= MinSegmentDuration))
+            var resolutionChanged = _current is not null && packet.Width > 0 && packet.Height > 0 &&
+                                    (packet.Width != _currentWidth || packet.Height != _currentHeight);
+            if (packet.IsKeyFrame && (_current is null || resolutionChanged || packet.Timestamp - _currentStart >= MinSegmentDuration))
             {
                 if (_current is not null) CloseSegment(packet.Timestamp);
                 _current = new MemoryStream();
                 _currentStart = packet.Timestamp;
+                _currentWidth = packet.Width;
+                _currentHeight = packet.Height;
             }
             if (_current is null) return; // Wait for the first keyframe.
             _current.Write(_muxer.Mux(packet));
@@ -142,11 +147,13 @@ public sealed class HlsServer : IAsyncDisposable
     private async Task ServeAsync(TcpClient socket, CancellationToken cancellationToken)
     {
         using var _ = socket;
+        socket.NoDelay = true;
         var stream = socket.GetStream();
+        var reader = new HttpHeaderReader(stream);
         try
         {
             // Players reuse connections, so keep answering requests until the client hangs up.
-            while (await HttpRequestHead.ReadAsync(stream, cancellationToken).ConfigureAwait(false) is { } request)
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false) is { } request)
             {
                 var path = request.Path.Split('?')[0];
                 byte[]? body = null;

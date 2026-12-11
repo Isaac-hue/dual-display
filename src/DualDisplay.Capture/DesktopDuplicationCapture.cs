@@ -32,9 +32,11 @@ public sealed class DesktopDuplicationCapture : IScreenCapture
     private ID3D11DeviceContext? _context;
     private IDXGIOutputDuplication? _duplication;
     private ID3D11Texture2D? _staging;
-    private byte[] _pixels = [];
+    private byte[] _pixelsA = [], _pixelsB = [];
+    private int _activeBuffer;
     private int _width, _height;
     private bool _hasImage;
+    private bool _dirty;
     private Thread? _thread;
     private volatile bool _running;
 
@@ -42,7 +44,7 @@ public sealed class DesktopDuplicationCapture : IScreenCapture
     public DesktopDuplicationCapture(DisplayInfo? display = null, int frameRate = 30)
     {
         _display = display;
-        _frameInterval = TimeSpan.FromSeconds(1.0 / frameRate);
+        _frameInterval = TimeSpan.FromSeconds(1.0 / Math.Max(1, frameRate));
     }
 
     public event Action<CapturedFrame>? FrameArrived;
@@ -130,8 +132,12 @@ public sealed class DesktopDuplicationCapture : IScreenCapture
             CPUAccessFlags = CpuAccessFlags.Read,
             BindFlags = BindFlags.None,
         });
-        _pixels = new byte[_width * _height * 4];
+        var byteCount = _width * _height * 4;
+        _pixelsA = new byte[byteCount];
+        _pixelsB = new byte[byteCount];
+        _activeBuffer = 0;
         _hasImage = false;
+        _dirty = false;
     }
 
     private void CaptureLoop(DisplayInfo display)
@@ -161,6 +167,7 @@ public sealed class DesktopDuplicationCapture : IScreenCapture
                         using var texture = resource.QueryInterface<ID3D11Texture2D>();
                         _context!.CopyResource(_staging!, texture);
                         _hasImage = true;
+                        _dirty = true;
                     }
                 }
                 finally
@@ -180,19 +187,32 @@ public sealed class DesktopDuplicationCapture : IScreenCapture
             nextTick += _frameInterval;
             if (nextTick < clock.Elapsed) nextTick = clock.Elapsed + _frameInterval; // Fell behind; don't burst.
 
-            ReadStaging();
-            FrameArrived?.Invoke(new CapturedFrame(_width, _height, clock.Elapsed, _staging!.NativePointer, _pixels));
+            if (_dirty)
+            {
+                _activeBuffer ^= 1;
+                ReadStaging(_activeBuffer == 0 ? _pixelsA : _pixelsB);
+                _dirty = false;
+            }
+            var pixels = _activeBuffer == 0 ? _pixelsA : _pixelsB;
+            FrameArrived?.Invoke(new CapturedFrame(_width, _height, clock.Elapsed, _staging!.NativePointer, pixels));
         }
     }
 
-    private void ReadStaging()
+    private void ReadStaging(byte[] destination)
     {
         var mapped = _context!.Map(_staging!, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
         try
         {
             var rowBytes = _width * 4;
-            for (var y = 0; y < _height; y++)
-                Marshal.Copy(mapped.DataPointer + y * (nint)mapped.RowPitch, _pixels, y * rowBytes, rowBytes);
+            if (mapped.RowPitch == rowBytes)
+            {
+                Marshal.Copy(mapped.DataPointer, destination, 0, rowBytes * _height);
+            }
+            else
+            {
+                for (var y = 0; y < _height; y++)
+                    Marshal.Copy(mapped.DataPointer + y * (nint)mapped.RowPitch, destination, y * rowBytes, rowBytes);
+            }
         }
         finally
         {
@@ -214,6 +234,7 @@ public sealed class DesktopDuplicationCapture : IScreenCapture
         _device?.Dispose();
         _device = null;
         _hasImage = false;
+        _dirty = false;
     }
 
     public void Dispose() => Stop();

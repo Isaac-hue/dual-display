@@ -12,8 +12,33 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
-      - run: dotnet build DualDisplay.sln -c Release
-      - run: dotnet test DualDisplay.sln -c Release --no-build
+      - name: Install ffmpeg for end-to-end streaming tests
+        shell: pwsh
+        run: |
+          # TestMedia encodes synthetic test streams with libx264 on headless CI runners (no GPU);
+          # the installer job below still bundles the LGPL build for distribution.
+          $assets = (Invoke-RestMethod https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest -Headers @{ Authorization = "Bearer ${{ github.token }}" }).assets
+          $asset = $assets | Where-Object name -Match '^ffmpeg-n[\d.]+-latest-win64-gpl-[\d.]+\.zip$' | Sort-Object name -Descending | Select-Object -First 1
+          if (-not $asset) { $asset = $assets | Where-Object name -EQ 'ffmpeg-master-latest-win64-gpl.zip' }
+          Invoke-WebRequest $asset.browser_download_url -OutFile ffmpeg-test.zip
+          if ($asset.digest -and $asset.digest.StartsWith('sha256:')) {
+            $expected = $asset.digest.Substring(7).ToUpperInvariant()
+            $actual = (Get-FileHash ffmpeg-test.zip -Algorithm SHA256).Hash.ToUpperInvariant()
+            if ($actual -ne $expected) { throw "ffmpeg SHA-256 mismatch: expected $expected, got $actual" }
+          }
+          Expand-Archive ffmpeg-test.zip -DestinationPath ffmpeg-test
+          $bin = Join-Path (Get-ChildItem ffmpeg-test -Directory | Select-Object -First 1).FullName 'bin'
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+      - run: dotnet build DualDisplay.sln -c Release -warnaserror
+      - name: Run unit and ffmpeg integration tests
+        shell: pwsh
+        run: |
+          $output = dotnet test DualDisplay.sln -c Release --no-build --nologo | Tee-Object -Variable lines
+          $lines | Out-Host
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (($lines -join "`n") -notmatch 'Skipped:\s+0\b') {
+            throw "Expected 0 skipped tests when ffmpeg is installed."
+          }
 
   installer:
     needs: windows
@@ -41,7 +66,12 @@ jobs:
           if (-not $asset) { $asset = $assets | Where-Object name -EQ 'ffmpeg-master-latest-win64-lgpl.zip' }
           Write-Host "Bundling $($asset.name)"
           Invoke-WebRequest $asset.browser_download_url -OutFile ffmpeg.zip
-          (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash
+          $ffmpegHash = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash.ToUpperInvariant()
+          Write-Host "SHA256: $ffmpegHash"
+          if ($asset.digest -and $asset.digest.StartsWith('sha256:')) {
+            $expected = $asset.digest.Substring(7).ToUpperInvariant()
+            if ($ffmpegHash -ne $expected) { throw "ffmpeg.zip SHA-256 mismatch: expected $expected, got $ffmpegHash" }
+          }
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg
           $root = Get-ChildItem ffmpeg -Directory | Select-Object -First 1
           Copy-Item "$($root.FullName)\bin\ffmpeg.exe" artifacts/publish/
@@ -52,16 +82,24 @@ jobs:
         run: |
           # Optional "Extend" virtual screen: the MIT-licensed, SignPath-signed VirtualDrivers
           # Virtual Display Driver, installed only if the user ticks the task in the installer
-          # (installer\vdd\install-vdd.ps1). Versions are PINNED (never "latest") to the exact
-          # assets the driver repo's own Community Scripts\silent-install.ps1 uses.
+          # (installer\vdd\install-vdd.ps1). Versions and SHA-256 hashes are PINNED (never "latest")
+          # to the exact assets the driver repo's own Community Scripts\silent-install.ps1 uses.
           $vdd = "artifacts/publish/vdd"
           New-Item -ItemType Directory -Path $vdd -Force | Out-Null
+
+          function Assert-Sha256([string]$Path, [string]$Expected) {
+            $actual = (Get-FileHash $Path -Algorithm SHA256).Hash.ToUpperInvariant()
+            Write-Host "SHA256 ($Path): $actual"
+            if ($actual -ne $Expected.ToUpperInvariant()) {
+              throw "SHA-256 mismatch for ${Path}: expected $Expected, got $actual"
+            }
+          }
 
           # NefCon v1.14.0 (nefarius' device/driver installer CLI): bundle x64\nefconw.exe.
           $nefconUrl = "https://github.com/nefarius/nefcon/releases/download/v1.14.0/nefcon_v1.14.0.zip"
           Write-Host "Downloading $nefconUrl"
           Invoke-WebRequest $nefconUrl -OutFile nefcon.zip
-          (Get-FileHash nefcon.zip -Algorithm SHA256).Hash
+          Assert-Sha256 nefcon.zip "A15557DA24A9EFCA203158DE3B43B0EAF982DB231F0194031F1ED428BC13E669"
           Expand-Archive nefcon.zip -DestinationPath nefcon -Force
           Copy-Item nefcon\x64\nefconw.exe "$vdd\nefconw.exe"
 
@@ -70,7 +108,7 @@ jobs:
           $driverUrl = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip"
           Write-Host "Downloading $driverUrl"
           Invoke-WebRequest $driverUrl -OutFile vdd-driver.zip
-          (Get-FileHash vdd-driver.zip -Algorithm SHA256).Hash
+          Assert-Sha256 vdd-driver.zip "E24210692B442B39AF763536330CE78B423F19342B7A7792C26DE3944E418B3A"
           Expand-Archive vdd-driver.zip -DestinationPath vdd-driver -Force
           # The archive contains a VirtualDisplayDriver\ folder (MttVDD.inf, mttvdd.cat, MttVDD.dll).
           $driverDir = Get-ChildItem vdd-driver -Directory -Recurse | Where-Object { Test-Path "$($_.FullName)\MttVDD.inf" } | Select-Object -First 1

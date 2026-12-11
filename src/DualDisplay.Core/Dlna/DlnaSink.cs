@@ -31,6 +31,12 @@ public sealed class DlnaSink : IReceiverSink, IAudioReceiverSink
     /// <summary>The URL the TV was told to play.</summary>
     public Uri? StreamUrl { get; private set; }
 
+    /// <summary>
+    /// Grace window with zero HTTP stream clients before the sink fails (long enough for Samsung/LG probe
+    /// requests that reconnect a second later, short enough to trigger auto-reconnect when a TV drops off).
+    /// </summary>
+    internal TimeSpan IdleTimeout { get; init; } = TimeSpan.FromSeconds(15);
+
     public async Task ConnectAsync(CancellationToken cancellationToken)
     {
         _transport = await AvTransportClient.CreateAsync(_http, new Uri(Receiver.DescriptionUrl!), cancellationToken).ConfigureAwait(false);
@@ -47,15 +53,23 @@ public sealed class DlnaSink : IReceiverSink, IAudioReceiverSink
 
     public ValueTask SendAsync(EncodedPacket packet, CancellationToken cancellationToken)
     {
+        EnsureClientActive();
         _server?.Broadcast(_muxer.Mux(packet), packet.IsKeyFrame);
         return ValueTask.CompletedTask;
     }
 
     public ValueTask SendAudioAsync(EncodedAudio audio, CancellationToken cancellationToken)
     {
+        EnsureClientActive();
         // Not a keyframe: audio only reaches TVs that have already synced on a video keyframe.
         _server?.Broadcast(_muxer.MuxAudio(audio), isKeyFrame: false);
         return ValueTask.CompletedTask;
+    }
+
+    private void EnsureClientActive()
+    {
+        if (_server is not null && _server.IdleDuration > IdleTimeout)
+            throw new IOException("The TV stopped pulling the video stream.");
     }
 
     /// <summary>The PC's IP address on the network that reaches the TV (no packets are sent).</summary>

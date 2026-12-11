@@ -1,7 +1,9 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Xml.Linq;
+using DualDisplay.Core.Browser;
 using DualDisplay.Core.Receivers;
 
 namespace DualDisplay.Core.Discovery;
@@ -17,9 +19,8 @@ public sealed class SsdpDiscovery : IReceiverDiscovery, IDisposable
 
     public async Task<IReadOnlyList<Receiver>> DiscoverAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
     {
-        using var udp = new UdpClient(AddressFamily.InterNetwork);
-        udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-        udp.Client.Bind(new IPEndPoint(IPAddress.Any, 0));
+        var bindAddresses = BrowserReceiverHost.LocalNetworkAddresses();
+        if (bindAddresses.Count == 0) bindAddresses = [IPAddress.Any];
 
         var mx = Math.Clamp((int)timeout.TotalSeconds, 1, 5);
         var request = Encoding.ASCII.GetBytes(
@@ -28,27 +29,50 @@ public sealed class SsdpDiscovery : IReceiverDiscovery, IDisposable
             "MAN: \"ssdp:discover\"\r\n" +
             $"MX: {mx}\r\n" +
             $"ST: {MediaRendererTarget}\r\n\r\n");
-        await udp.SendAsync(request, MulticastEndPoint, cancellationToken).ConfigureAwait(false);
 
-        var locations = new Dictionary<string, SsdpResponse>(StringComparer.OrdinalIgnoreCase);
+        var locations = new ConcurrentDictionary<string, SsdpResponse>(StringComparer.OrdinalIgnoreCase);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(timeout);
+
+        await Task.WhenAll(bindAddresses.Select(addr => ProbeInterfaceAsync(addr, request, locations, cts.Token, cancellationToken))).ConfigureAwait(false);
+
+        var receivers = await Task.WhenAll(locations.Values.Select(r => DescribeAsync(r, cancellationToken))).ConfigureAwait(false);
+        return receivers.OfType<Receiver>().ToList();
+    }
+
+    private static async Task ProbeInterfaceAsync(
+        IPAddress bindAddress,
+        byte[] request,
+        ConcurrentDictionary<string, SsdpResponse> locations,
+        CancellationToken windowToken,
+        CancellationToken callerToken)
+    {
         try
         {
+            using var udp = new UdpClient(AddressFamily.InterNetwork);
+            udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            udp.Client.Bind(new IPEndPoint(bindAddress, 0));
+            if (!bindAddress.Equals(IPAddress.Any))
+            {
+                udp.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface, bindAddress.GetAddressBytes());
+            }
+
+            await udp.SendAsync(request, MulticastEndPoint, windowToken).ConfigureAwait(false);
             while (true)
             {
-                var result = await udp.ReceiveAsync(cts.Token).ConfigureAwait(false);
+                var result = await udp.ReceiveAsync(windowToken).ConfigureAwait(false);
                 if (SsdpResponse.TryParse(Encoding.ASCII.GetString(result.Buffer), out var response))
                     locations.TryAdd(response.Location.ToString(), response);
             }
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
         {
             // Search window closed.
         }
-
-        var receivers = await Task.WhenAll(locations.Values.Select(r => DescribeAsync(r, cancellationToken))).ConfigureAwait(false);
-        return receivers.OfType<Receiver>().ToList();
+        catch (SocketException)
+        {
+            // Interface went down or refuses multicast; other interfaces continue.
+        }
     }
 
     private async Task<Receiver?> DescribeAsync(SsdpResponse response, CancellationToken cancellationToken)

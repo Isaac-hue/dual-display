@@ -41,9 +41,12 @@ public sealed class WindowCapture : IScreenCapture
 
     private readonly object _sync = new();
     private byte[] _latest = [];   // Most recent captured image (written by the pool thread).
-    private byte[] _emit = [];     // Stable snapshot handed to subscribers (written by the emit thread).
+    private byte[] _emitA = [], _emitB = []; // Double-buffered stable snapshots handed to subscribers.
+    private int _activeEmit;
     private int _latestWidth, _latestHeight;
+    private int _emitWidth, _emitHeight;
     private bool _hasImage;
+    private bool _dirty;
 
     private ID3D11Device? _device;
     private ID3D11DeviceContext? _context;
@@ -210,11 +213,19 @@ public sealed class WindowCapture : IScreenCapture
                     var rowBytes = w * 4;
                     var total = rowBytes * h;
                     if (_latest.Length != total) _latest = new byte[total];
-                    for (var y = 0; y < h; y++)
-                        Marshal.Copy(mapped.DataPointer + y * (nint)mapped.RowPitch, _latest, y * rowBytes, rowBytes);
+                    if (mapped.RowPitch == rowBytes)
+                    {
+                        Marshal.Copy(mapped.DataPointer, _latest, 0, total);
+                    }
+                    else
+                    {
+                        for (var y = 0; y < h; y++)
+                            Marshal.Copy(mapped.DataPointer + y * (nint)mapped.RowPitch, _latest, y * rowBytes, rowBytes);
+                    }
                     _latestWidth = w;
                     _latestHeight = h;
                     _hasImage = true;
+                    _dirty = true;
                 }
             }
             finally
@@ -252,12 +263,20 @@ public sealed class WindowCapture : IScreenCapture
             {
                 if (_hasImage)
                 {
-                    w = _latestWidth;
-                    h = _latestHeight;
-                    var total = w * h * 4;
-                    if (_emit.Length != total) _emit = new byte[total];
-                    Array.Copy(_latest, _emit, total);
-                    snapshot = _emit;
+                    if (_dirty)
+                    {
+                        _activeEmit ^= 1;
+                        _emitWidth = _latestWidth;
+                        _emitHeight = _latestHeight;
+                        var total = _emitWidth * _emitHeight * 4;
+                        ref var target = ref (_activeEmit == 0 ? ref _emitA : ref _emitB);
+                        if (target.Length != total) target = new byte[total];
+                        Array.Copy(_latest, target, total);
+                        _dirty = false;
+                    }
+                    w = _emitWidth;
+                    h = _emitHeight;
+                    snapshot = _activeEmit == 0 ? _emitA : _emitB;
                 }
             }
 

@@ -18,6 +18,7 @@ public class MirrorEngineTests
         {
             for (var i = 0; i < count; i++) FrameArrived?.Invoke(new CapturedFrame(1920, 1080, TimeSpan.FromMilliseconds(i * 33), 0, ReadOnlyMemory<byte>.Empty));
         }
+        public void EmitCustom(CapturedFrame frame) => FrameArrived?.Invoke(frame);
     }
 
     private sealed class SlowSink(Receiver receiver, TimeSpan delay) : IReceiverSink
@@ -202,6 +203,100 @@ public class MirrorEngineTests
         await using var engine = new MirrorEngine(() => new FakeCapture(), () => new PlaceholderEncoder());
         await engine.RestartAsync();
         Assert.False(engine.IsRunning);
+    }
+
+    [Fact]
+    public async Task FreezeAndBlackModes_FeedSilentPcm_WhileKeepingAudioPacketsFlowing()
+    {
+        var videoCapture = new PixelCapture();
+        var audioCapture = new FakeAudioCapture();
+        var audioEncoder = new RecordingAudioEncoder();
+        var sink = new AudioCountingSink(Tv("tv"));
+
+        await using var engine = new MirrorEngine(
+            () => videoCapture,
+            () => new RecordingEncoder(),
+            () => audioCapture,
+            () => audioEncoder)
+        {
+            AudioEnabled = true,
+        };
+        await engine.AddAsync(sink);
+
+        videoCapture.Emit(10);      // sync sink on initial video keyframe
+        audioCapture.Emit(0x7F);    // Live → non-zero PCM reaches encoder
+        engine.Freeze();
+        audioCapture.Emit(0x7F);    // Frozen → zeroed silent PCM reaches encoder, packet still delivered
+        engine.ShowStatic(Filled(0), 4, 4);
+        audioCapture.Emit(0x7F);    // Black → zeroed silent PCM reaches encoder, packet still delivered
+        engine.GoLive();
+        audioCapture.Emit(0x55);    // Live again → live PCM resumes
+
+        await WaitUntil(() => sink.AudioPackets == 4);
+        Assert.Equal(new byte[] { 0x7F, 0x00, 0x00, 0x55 }, audioEncoder.FirstBytes);
+    }
+
+    [Fact]
+    public async Task Freeze_HoldsPreFreezePixels_EvenWhenCaptureReusesSingleBuffer()
+    {
+        var sharedBuffer = new byte[4 * 4 * 4];
+        Array.Fill(sharedBuffer, (byte)42);
+        var capture = new FakeCapture();
+        var encoder = new RecordingEncoder();
+        await using var engine = new MirrorEngine(() => capture, () => encoder);
+        await engine.AddAsync(new CountingSink(Tv("tv")));
+
+        capture.EmitCustom(new CapturedFrame(4, 4, TimeSpan.Zero, 0, sharedBuffer));
+        engine.Freeze();
+
+        // Simulate a single-buffer capture overwriting its array on the next frame after Freeze was clicked.
+        Array.Fill(sharedBuffer, (byte)99);
+        capture.EmitCustom(new CapturedFrame(4, 4, TimeSpan.FromMilliseconds(33), 0, sharedBuffer));
+
+        Assert.Equal(new byte[] { 42, 42 }, encoder.Fills);
+    }
+
+    private sealed class FakeAudioCapture : IAudioCapture
+    {
+        public event Action<AudioFrame>? FrameArrived;
+        public void Start() { }
+        public void Stop() { }
+        public void Dispose() { }
+        public void Emit(byte sampleByte)
+        {
+            var pcm = new byte[1920];
+            Array.Fill(pcm, sampleByte);
+            FrameArrived?.Invoke(new AudioFrame(pcm, 48000, 2));
+        }
+    }
+
+    private sealed class RecordingAudioEncoder : IAudioEncoder
+    {
+        public List<byte> FirstBytes { get; } = [];
+        public event Action<EncodedAudio>? PacketReady;
+        public void Submit(AudioFrame frame)
+        {
+            FirstBytes.Add(frame.Pcm.Span[0]);
+            // Verify the entire block is zeroed when silent.
+            if (frame.Pcm.Span[0] == 0) Assert.All(frame.Pcm.ToArray(), b => Assert.Equal(0, b));
+            PacketReady?.Invoke(new EncodedAudio(new byte[] { 1, 2, 3 }, TimeSpan.Zero));
+        }
+        public void Dispose() { }
+    }
+
+    private sealed class AudioCountingSink(Receiver receiver) : IReceiverSink, IAudioReceiverSink
+    {
+        private long _audioPackets;
+        public Receiver Receiver { get; } = receiver;
+        public long AudioPackets => Interlocked.Read(ref _audioPackets);
+        public Task ConnectAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public ValueTask SendAsync(EncodedPacket packet, CancellationToken cancellationToken) => ValueTask.CompletedTask;
+        public ValueTask SendAudioAsync(EncodedAudio audio, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _audioPackets);
+            return ValueTask.CompletedTask;
+        }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     internal static async Task WaitUntil(Func<bool> condition)

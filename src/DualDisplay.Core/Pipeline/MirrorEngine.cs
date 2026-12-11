@@ -27,9 +27,12 @@ public sealed class MirrorEngine : IAsyncDisposable
     private long _framesCaptured;
 
     private volatile OutputMode _output = OutputMode.Live;
+    private readonly object _frameLock = new();
+    private CapturedFrame _lastLive;
     private byte[]? _held;            // a copy of the last live frame, held while frozen
     private int _heldWidth, _heldHeight;
     private volatile StaticImage? _static; // the black/logo image shown in Black mode
+    private byte[] _silence = [];
 
     public MirrorEngine(Func<IScreenCapture> captureFactory, Func<IVideoEncoder> encoderFactory,
         Func<IAudioCapture>? audioCaptureFactory = null, Func<IAudioEncoder>? audioEncoderFactory = null)
@@ -54,15 +57,22 @@ public sealed class MirrorEngine : IAsyncDisposable
     /// What the receivers are shown: the live screen, a frozen copy of the last frame (so the operator can work
     /// on the PC without it appearing on the TVs), or a static black/logo screen. The capture keeps running and
     /// the stream keeps flowing in every mode, so switching is instant and no receiver has to reconnect.
-    /// Sound is only sent in <see cref="OutputMode.Live"/>.
+    /// Encoded silence replaces live sound outside <see cref="OutputMode.Live"/> so receiver audio buffers never stall.
     /// </summary>
     public OutputMode Output => _output;
 
     /// <summary>Shows the live screen again.</summary>
     public void GoLive() => _output = OutputMode.Live;
 
-    /// <summary>Holds the last frame on every receiver (also used for pause). The next live frame is captured for it.</summary>
-    public void Freeze() => _output = OutputMode.Frozen;
+    /// <summary>Holds the last frame on every receiver (also used for pause). If none was seen yet, the next live frame is captured for it.</summary>
+    public void Freeze()
+    {
+        lock (_frameLock)
+        {
+            if (!_lastLive.Pixels.IsEmpty) HoldFrameLocked(_lastLive);
+            _output = OutputMode.Frozen;
+        }
+    }
 
     /// <summary>Shows a fixed image (a solid colour, optionally with a logo) on every receiver, sized to the capture.</summary>
     public void ShowStatic(byte[] bgra, int width, int height)
@@ -202,10 +212,11 @@ public sealed class MirrorEngine : IAsyncDisposable
         }
         if (_encoder is not null)
         {
-            _encoder.Dispose();
             _encoder.PacketReady -= OnPacket;
+            _encoder.Dispose();
             _encoder = null;
         }
+        lock (_frameLock) _lastLive = default;
     }
 
     private void OnFrame(CapturedFrame frame)
@@ -223,39 +234,62 @@ public sealed class MirrorEngine : IAsyncDisposable
     /// </summary>
     private CapturedFrame EffectiveFrame(CapturedFrame live)
     {
-        switch (_output)
+        lock (_frameLock)
         {
-            case OutputMode.Frozen:
-                if (_held is not null && _heldWidth == live.Width && _heldHeight == live.Height)
-                    return new CapturedFrame(_heldWidth, _heldHeight, live.Timestamp, 0, _held);
-                HoldLiveFrame(live); // froze before a frame was held, or resolution changed: grab this one
-                return live;
-            case OutputMode.Black when _static is { } image && image.Width == live.Width && image.Height == live.Height:
-                return new CapturedFrame(image.Width, image.Height, live.Timestamp, 0, image.Pixels);
-            case OutputMode.Black:
-                return live; // no matching static image yet (e.g. resolution changed): stay live until one is set
-            default:
-                HoldLiveFrame(live);
-                return live;
+            switch (_output)
+            {
+                case OutputMode.Frozen:
+                    if (_held is not null && _heldWidth == live.Width && _heldHeight == live.Height)
+                        return new CapturedFrame(_heldWidth, _heldHeight, live.Timestamp, 0, _held);
+                    HoldFrameLocked(live); // froze before a frame was held, or resolution changed: grab this one
+                    return live;
+                case OutputMode.Black when _static is { } image && image.Width == live.Width && image.Height == live.Height:
+                    _lastLive = live;
+                    return new CapturedFrame(image.Width, image.Height, live.Timestamp, 0, image.Pixels);
+                case OutputMode.Black:
+                    _lastLive = live;
+                    return live; // no matching static image yet (e.g. resolution changed): stay live until one is set
+                default:
+                    _lastLive = live;
+                    return live;
+            }
         }
     }
 
-    /// <summary>Keeps a copy of the latest live frame so a later Freeze can hold exactly what was on screen.</summary>
-    private void HoldLiveFrame(CapturedFrame live)
+    /// <summary>Snapshots a frame once when entering <see cref="OutputMode.Frozen"/>, avoiding a full-frame copy on every live tick.</summary>
+    private void HoldFrameLocked(CapturedFrame live)
     {
         if (live.Pixels.IsEmpty) return;
         if (_held is null || _held.Length != live.Pixels.Length)
         {
             _held = new byte[live.Pixels.Length];
-            _heldWidth = live.Width;
-            _heldHeight = live.Height;
         }
         live.Pixels.Span.CopyTo(_held);
         _heldWidth = live.Width;
         _heldHeight = live.Height;
     }
 
-    private void OnAudioFrame(AudioFrame frame) => _audioEncoder?.Submit(frame);
+    private void OnAudioFrame(AudioFrame frame)
+    {
+        var encoder = _audioEncoder;
+        if (encoder is null || frame.Pcm.IsEmpty) return;
+
+        if (_output != OutputMode.Live)
+        {
+            // Keep feeding silent PCM while frozen or black so the audio timeline and browser MediaSource buffers
+            // continue smoothly instead of stalling until GoLive.
+            var silence = _silence;
+            if (silence.Length < frame.Pcm.Length)
+            {
+                silence = new byte[frame.Pcm.Length];
+                _silence = silence;
+            }
+            encoder.Submit(new AudioFrame(silence.AsMemory(0, frame.Pcm.Length), frame.SampleRate, frame.Channels));
+            return;
+        }
+
+        encoder.Submit(frame);
+    }
 
     private void OnPacket(EncodedPacket packet)
     {
@@ -283,8 +317,6 @@ public sealed class MirrorEngine : IAsyncDisposable
 
     private void OnAudioPacket(EncodedAudio audio)
     {
-        if (_output != OutputMode.Live) return; // a frozen or black screen is silent, not accompanied by live room sound
-
         List<SinkQueue> queues;
         lock (_queuesLock) queues = _queues;
 

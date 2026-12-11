@@ -39,11 +39,16 @@ public static class FfmpegLocator
             UseShellExecute = false,
             CreateNoWindow = true,
         };
-        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=320x240:r=30", "-frames:v", "3", "-vf", "format=nv12", "-c:v", codec, "-f", "null", "-" })
+        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=320x240:r=30", "-frames:v", "3", "-vf", "format=nv12", "-c:v", codec, "-g", "15", "-bf", "0" })
+            startInfo.ArgumentList.Add(arg);
+        foreach (var opt in FfmpegEncoder.LowLatencyOptions(codec))
+            startInfo.ArgumentList.Add(opt);
+        foreach (var arg in new[] { "-f", "null", "-" })
             startInfo.ArgumentList.Add(arg);
 
         using var process = Process.Start(startInfo);
         if (process is null) return false;
+        ChildProcessJob.Attach(process);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(10));
         try
@@ -54,7 +59,7 @@ public static class FfmpegLocator
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            process.Kill();
+            try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
             return false;
         }
     }

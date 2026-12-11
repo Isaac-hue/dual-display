@@ -1,4 +1,5 @@
 using System.Windows;
+using DualDisplay.Core.Diagnostics;
 
 namespace DualDisplay.App;
 
@@ -13,6 +14,20 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        DispatcherUnhandledException += (_, args) =>
+        {
+            DiagnosticLog.Error("Dispatcher unhandled exception", args.Exception);
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            DiagnosticLog.Error("AppDomain unhandled exception", args.ExceptionObject as Exception);
+        };
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            DiagnosticLog.Warn("Unobserved background task exception", args.Exception);
+            args.SetObserved();
+        };
+
         _singleInstance = new Mutex(initiallyOwned: true, @"Local\DualDisplay.SingleInstance", out var isFirst);
         if (!isFirst)
         {
@@ -22,6 +37,7 @@ public partial class App : Application
             return;
         }
 
+        DiagnosticLog.Info("Dual Display starting up.");
         _viewModel = new MainViewModel(Dispatcher);
         _window = new MainWindow(_viewModel);
         _tray = new TrayIcon(
@@ -37,6 +53,7 @@ public partial class App : Application
         }
         catch (Exception ex)
         {
+            DiagnosticLog.Error("Startup initialization failed", ex);
             MessageBox.Show(_window, $"Dual Display couldn't start: {ex.Message}", "Dual Display", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -48,16 +65,20 @@ public partial class App : Application
         if (_quitting) return; // closing the window and the tray "Quit" both land here
         _quitting = true;
 
+        DiagnosticLog.Info("Dual Display shutting down.");
         _window?.Hide(); // disappear immediately, then clean up in the background
 
         try
         {
-            // Stop mirroring cleanly (STOP the Chromecast, drop firewall rules, close servers), but never let a
+            // Stop mirroring cleanly (STOP the Chromecast, stop DLNA playback, close servers), but never let a
             // sink that won't close keep the app alive: give shutdown a few seconds, then exit regardless.
             if (_viewModel is not null)
-                await Task.WhenAny(_viewModel.DisposeAsync().AsTask(), Task.Delay(TimeSpan.FromSeconds(3)));
+                await Task.WhenAny(_viewModel.DisposeAsync().AsTask(), Task.Delay(TimeSpan.FromSeconds(4)));
         }
-        catch (Exception) { /* quitting regardless of a shutdown error */ }
+        catch (Exception ex)
+        {
+            DiagnosticLog.Warn("Error during shutdown cleanup", ex);
+        }
 
         _tray?.Dispose();
         try { _singleInstance?.ReleaseMutex(); } catch (Exception) { }
