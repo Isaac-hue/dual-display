@@ -114,7 +114,7 @@ public sealed class FfmpegEncoder : IVideoEncoder
         "h264_nvenc" => ["-preset", "p1", "-tune", "ull", "-zerolatency", "1"],
         "h264_qsv" => ["-preset", "veryfast", "-look_ahead", "0"],
         "h264_amf" => ["-usage", "ultralowlatency", "-quality", "speed"],
-        "h264_mf" => ["-scenario", "display_remoting", "-hw_encoding", "1"],
+        "h264_mf" => ["-scenario", "display_remoting"],
         "libx264" => ["-preset", "veryfast", "-tune", "zerolatency", "-profile:v", "high"],
         _ => [],
     };

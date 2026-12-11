@@ -15,9 +15,11 @@ jobs:
       - name: Install ffmpeg for end-to-end streaming tests
         shell: pwsh
         run: |
+          # TestMedia encodes synthetic test streams with libx264 on headless CI runners (no GPU);
+          # the installer job below still bundles the LGPL build for distribution.
           $assets = (Invoke-RestMethod https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest -Headers @{ Authorization = "Bearer ${{ github.token }}" }).assets
-          $asset = $assets | Where-Object name -Match '^ffmpeg-n[\d.]+-latest-win64-lgpl-[\d.]+\.zip$' | Sort-Object name -Descending | Select-Object -First 1
-          if (-not $asset) { $asset = $assets | Where-Object name -EQ 'ffmpeg-master-latest-win64-lgpl.zip' }
+          $asset = $assets | Where-Object name -Match '^ffmpeg-n[\d.]+-latest-win64-gpl-[\d.]+\.zip$' | Sort-Object name -Descending | Select-Object -First 1
+          if (-not $asset) { $asset = $assets | Where-Object name -EQ 'ffmpeg-master-latest-win64-gpl.zip' }
           Invoke-WebRequest $asset.browser_download_url -OutFile ffmpeg-test.zip
           if ($asset.digest -and $asset.digest.StartsWith('sha256:')) {
             $expected = $asset.digest.Substring(7).ToUpperInvariant()
