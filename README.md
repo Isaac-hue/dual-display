@@ -24,30 +24,30 @@ Closing the window stops mirroring cleanly and quits Dual Display. While running
 |---|---|---|
 | Browser (Safari, Chrome, Edge, Firefox, iPad/iPhone, many TV browsers) | WebSocket stream (video + AAC audio) played with Media Source Extensions | well under a second |
 | DLNA smart TV | MPEG-TS over HTTP, started with UPnP AVTransport | 2 to 10 seconds (TVs buffer) |
-| Chromecast / Google TV | Google's Default Media Receiver plays a live HLS stream from the PC | 1 to 4 seconds |
+| Chromecast / Google TV / Android TV | Native Google Cast Streaming (`0F5096E8`: AES-128-CTR RTP/RTCP over UDP), with automatic fallback to live HLS (`CC1AD845`) | ~0.4 seconds (1 to 4 seconds on HLS fallback) |
 
 ## How it works
 
 ```
 Desktop Duplication / WGC ──► one H.264 encode ──┬──► browser viewer (fragmented MP4 over WebSocket)
   (display or window,         (ffmpeg: NVIDIA,   ├──► DLNA TV (MPEG-TS: H.264 + AAC over HTTP)
-   60 fps HW / 30 fps SW)      Intel, AMD, MF    └──► Chromecast (live HLS: H.264 + AAC, Cast V2 control)
-                               or libx264)
-System audio (WASAPI loopback) ──► one AAC encode ──┘  (shared across browser, DLNA and Cast)
+   60 fps HW / 30 fps SW)      Intel, AMD, MF    └──► Chromecast / Android TV (Cast Streaming RTP/UDP,
+                               or libx264)            with automatic live HLS fallback)
+System audio (WASAPI loopback) ──► one AAC encode ──┘  (48 kHz stereo, shared across browser, DLNA and Cast)
 ```
 
 The screen (or selected window) is captured and encoded once and shared by every receiver. Hardware encoders (NVIDIA NVENC, Intel Quick Sync, AMD AMF) run at 60 fps; Media Foundation and software fallback run at 30 fps. Each receiver has its own queue, so a slow one drops frames and resumes at the next keyframe without holding back the other.
 
-When **Send this PC's sound** is on, the system audio is captured with WASAPI loopback, encoded once to AAC, and sent alongside the video to DLNA TVs, Chromecasts, and browser viewers on a shared media timeline. Loopback delivers nothing while the PC is silent (and Freeze/Black modes mute room sound), so a pacing thread fills silent intervals with zeroed PCM to keep the audio timeline aligned with the wall clock and prevent receiver buffers from stalling.
+When **Send this PC's sound** is on, the system audio is captured with WASAPI loopback, encoded once to 48 kHz stereo AAC, and sent alongside the video to DLNA TVs, Chromecasts, and browser viewers on a shared media timeline. Loopback delivers nothing while the PC is silent (and Freeze/Black modes mute room sound), so a pacing thread fills silent intervals with zeroed PCM to keep the audio timeline aligned with the wall clock and prevent receiver buffers from stalling.
 
-Both screens are driven from that one encode and start at the same keyframe, so they stay in step at the source. Any visible difference between the two comes from the receivers themselves: a DLNA or Chromecast TV buffers before it shows anything, and two TVs of the same make and model buffer by about the same amount. Mixing a fast receiver (the browser page, well under a second) with a buffering TV will show them a couple of seconds apart.
+Both screens are driven from that one encode and start at the same keyframe, so they stay in step at the source. Any visible difference between the two comes from the receivers themselves: Cast Streaming receivers target a uniform ~400 ms playout delay (close to the browser page's sub-second delay), whereas DLNA smart TVs buffer several seconds before displaying video.
 
 | Project | What it is |
 |---|---|
 | `src/DualDisplay.App` | WPF app: AirParrot-style window, live controls (Freeze, Black/logo, Lock mode), persisted settings, tray icon, live preview |
-| `src/DualDisplay.Core` | `MirrorEngine` fan-out, ffmpeg video + AAC audio encoders, MPEG-TS muxer (H.264 + AAC), DLNA sender, Cast sender (Cast V2 channel, HLS server), browser receiver (HTTP + WebSocket server, fMP4 muxer, viewer page), rolling `DiagnosticLog` |
+| `src/DualDisplay.Core` | `MirrorEngine` fan-out, ffmpeg video + AAC audio encoders, MPEG-TS muxer (H.264 + AAC), DLNA sender, Cast sender (Cast V2 channel, native Cast Streaming AES-128-CTR RTP/RTCP UDP sender, HLS fallback server), browser receiver (HTTP + WebSocket server, fMP4 muxer, viewer page), rolling `DiagnosticLog` |
 | `src/DualDisplay.Capture` | DXGI Desktop Duplication display capture, `Windows.Graphics.Capture` single-window capture, WASAPI loopback system-audio capture |
-| `tests/DualDisplay.Core.Tests` | xUnit tests, including end-to-end DLNA, Cast (against a fake Chromecast) and browser streams checked with ffprobe |
+| `tests/DualDisplay.Core.Tests` | xUnit tests, including end-to-end DLNA, Cast (native Cast Streaming + HLS fallback against a fake Chromecast) and browser streams checked with ffprobe |
 | `installer/` | Inno Setup script + optional signed Virtual Display Driver for Extend mode; CI builds `DualDisplay-Setup.exe` |
 
 ## Build from source
@@ -63,6 +63,5 @@ Needs the .NET 8 SDK. When running from source, put `ffmpeg.exe` (and `ffprobe.e
 ## Not done yet
 
 - **AirPlay.** AirPlay screen mirroring encrypts the stream key with Apple's FairPlay. No open-source project implements the sending side, and doing it means reverse-engineering Apple's protection. That carries legal risk (anti-circumvention law such as the DMCA) and can break with any Apple update. Until then, Macs, iPads and iPhones work through the browser receiver (with video and sound).
-- **Sub-second Chromecast mirroring.** Chromecasts currently play a live HLS stream, which adds 1 to 4 seconds of delay. Cast's own RTP screen-mirroring protocol (Google's Open Screen library) would cut that to under a second.
 
 Research notes on protocols and libraries: [docs/research.md](docs/research.md).

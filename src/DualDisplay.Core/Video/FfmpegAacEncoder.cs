@@ -13,6 +13,12 @@ public sealed class FfmpegAacEncoder : IAudioEncoder
     /// <summary>AAC-LC always codes 1024 samples per frame, which fixes each frame's duration.</summary>
     private const int SamplesPerFrame = 1024;
 
+    /// <summary>
+    /// Output sample rate in Hz. Resampling to 48 kHz stereo guarantees compatibility with Cast Streaming
+    /// (<c>timeBase: "1/48000"</c>), DLNA TVs, and browsers regardless of the PC's WASAPI mixer rate (44.1 / 48 / 96 kHz).
+    /// </summary>
+    public const int OutputSampleRate = 48000;
+
     private readonly string _ffmpegPath;
     private readonly int _bitrateKbps;
     private readonly AdtsSplitter _splitter = new();
@@ -61,9 +67,9 @@ public sealed class FfmpegAacEncoder : IAudioEncoder
     [
         "-hide_banner", "-loglevel", "error",
         "-f", "s16le", "-ar", $"{sampleRate}", "-ac", $"{channels}", "-i", "pipe:0",
-        // AAC-LC, downmixed to stereo: a 5.1 default device still yields a track TVs and Chromecasts play.
-        // Sample rate is left unchanged so the per-frame timestamps (derived from the input rate) stay correct.
-        "-c:a", "aac", "-b:a", $"{bitrateKbps}k", "-ac", "2",
+        // AAC-LC, resampled to 48 kHz stereo: a 5.1 or 44.1 kHz default device still yields a uniform track
+        // that Cast Streaming (1/48000), DLNA TVs, and browsers play without rate mismatches.
+        "-c:a", "aac", "-b:a", $"{bitrateKbps}k", "-ar", $"{OutputSampleRate}", "-ac", "2",
         // Flush every packet so audio doesn't lag the video while ffmpeg fills an output buffer.
         "-flush_packets", "1", "-f", "adts", "pipe:1",
     ];
@@ -111,7 +117,7 @@ public sealed class FfmpegAacEncoder : IAudioEncoder
 
     private void Emit(ReadOnlyMemory<byte> adtsFrame)
     {
-        var timestamp = TimeSpan.FromSeconds((double)(_frameIndex++ * SamplesPerFrame) / _sampleRate);
+        var timestamp = TimeSpan.FromSeconds((double)(_frameIndex++ * SamplesPerFrame) / OutputSampleRate);
         PacketReady?.Invoke(new EncodedAudio(adtsFrame, timestamp));
     }
 
