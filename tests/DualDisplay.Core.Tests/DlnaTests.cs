@@ -97,6 +97,7 @@ public class DlnaTests
         await WaitUntil(() => tv.Connected);
         foreach (var packet in TestMedia.EncodeFrames(60))
             await sink.SendAsync(packet, CancellationToken.None);
+        await WaitUntil(() => sink.BytesQueued > 0 && tv.BytesReceived >= sink.BytesQueued);
         await sink.DisposeAsync();
 
         var path = Path.Combine(Path.GetTempPath(), $"dualdisplay-{Guid.NewGuid():N}.ts");
@@ -179,7 +180,9 @@ public class DlnaTests
         public string DescriptionUrl => $"http://127.0.0.1:{Port}/dmr/desc.xml";
         public IReadOnlyList<string> Actions { get { lock (_actions) return [.. _actions]; } }
         public Uri? PlayedUri { get; private set; }
+        private long _bytesReceived;
         public bool Connected { get; private set; }
+        public long BytesReceived => Interlocked.Read(ref _bytesReceived);
 
         public async Task<byte[]> PullStreamAsync()
         {
@@ -187,7 +190,17 @@ public class DlnaTests
             using var response = await http.GetAsync(PlayedUri, HttpCompletionOption.ResponseHeadersRead);
             Connected = true;
             using var body = new MemoryStream();
-            try { await (await response.Content.ReadAsStreamAsync()).CopyToAsync(body); }
+            try
+            {
+                await using var stream = await response.Content.ReadAsStreamAsync();
+                var buffer = new byte[16 * 1024];
+                int read;
+                while ((read = await stream.ReadAsync(buffer)) > 0)
+                {
+                    body.Write(buffer, 0, read);
+                    Interlocked.Add(ref _bytesReceived, read);
+                }
+            }
             catch (Exception ex) when (ex is IOException or HttpRequestException) { } // Server closed the stream.
             return body.ToArray();
         }
