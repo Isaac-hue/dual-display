@@ -103,20 +103,20 @@ jobs:
           Expand-Archive nefcon.zip -DestinationPath nefcon -Force
           Copy-Item nefcon\x64\nefconw.exe "$vdd\nefconw.exe"
 
-          # Virtual Display Driver 25.7.23, "Driver Only" build. The asset is named "-x86" upstream
-          # but is the architecture-neutral driver package the silent-install script installs on x64.
-          $driverUrl = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip"
+          # Virtual Display Driver 26.12.3, signed x64 "Driver Only" build (IddCx 1.11 with D3D12/D3D11 fallback).
+          $driverUrl = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip"
           Write-Host "Downloading $driverUrl"
           Invoke-WebRequest $driverUrl -OutFile vdd-driver.zip
-          Assert-Sha256 vdd-driver.zip "E24210692B442B39AF763536330CE78B423F19342B7A7792C26DE3944E418B3A"
+          Assert-Sha256 vdd-driver.zip "9238068C6288E05445381E7BFB111D71E1A554D44F5F9293D5156D181C83C066"
           Expand-Archive vdd-driver.zip -DestinationPath vdd-driver -Force
-          # The archive contains a VirtualDisplayDriver\ folder (MttVDD.inf, mttvdd.cat, MttVDD.dll).
-          $driverDir = Get-ChildItem vdd-driver -Directory -Recurse | Where-Object { Test-Path "$($_.FullName)\MttVDD.inf" } | Select-Object -First 1
-          if (-not $driverDir) { throw "VirtualDisplayDriver folder with MttVDD.inf not found in the driver zip" }
-          Copy-Item $driverDir.FullName "$vdd\VirtualDisplayDriver" -Recurse -Force
+          # Locate MttVDD.inf whether packaged at the archive root or inside a VirtualDisplayDriver\ subfolder.
+          $infFile = Get-ChildItem vdd-driver -Filter "MttVDD.inf" -Recurse | Select-Object -First 1
+          if (-not $infFile) { throw "MttVDD.inf not found in the driver zip" }
+          New-Item -ItemType Directory -Path "$vdd\VirtualDisplayDriver" -Force | Out-Null
+          Copy-Item "$($infFile.DirectoryName)\*" "$vdd\VirtualDisplayDriver" -Recurse -Force
 
           # Driver LICENSE (MIT), pinned to the same release tag.
-          Invoke-WebRequest "https://raw.githubusercontent.com/VirtualDrivers/Virtual-Display-Driver/25.7.23/LICENSE" -OutFile "$vdd\VirtualDisplayDriver-LICENSE.txt"
+          Invoke-WebRequest "https://raw.githubusercontent.com/VirtualDrivers/Virtual-Display-Driver/26.12.3/LICENSE" -OutFile "$vdd\VirtualDisplayDriver-LICENSE.txt"
 
           # Install/uninstall scripts the elevated installer runs (committed under installer\vdd\).
           Copy-Item installer\vdd\install-vdd.ps1 "$vdd\install-vdd.ps1"

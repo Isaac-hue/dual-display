@@ -214,10 +214,35 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         // Re-list displays so a virtual screen added since launch (or a monitor just plugged in) is seen.
         _shareTargets = LoadShareTargets();
-        OnPropertyChanged(nameof(ShareTargets));
         var extended = _shareTargets.FirstOrDefault(t => t.Display is { IsPrimary: false });
-        if (extended is not null) { SelectedTarget = extended; Notice = ExtendHint; }
-        else Notice = NoExtendHint; // leave the current source alone until a second screen appears
+
+        // If a virtual/second monitor is installed but Windows left it disconnected ("Show only on 1"),
+        // ask Windows to switch to Extend topology (same as Win+P -> Extend) and re-scan.
+        if (extended is null)
+        {
+            var result = DisplayTopology.EnableExtend();
+            DiagnosticLog.Info($"Extend mode requested Windows Extend topology (SetDisplayConfig={result}).");
+            if (result == 0)
+            {
+                _shareTargets = LoadShareTargets();
+                extended = _shareTargets.FirstOrDefault(t => t.Display is { IsPrimary: false });
+            }
+        }
+
+        OnPropertyChanged(nameof(ShareTargets));
+
+        var displaySummary = string.Join(", ", _shareTargets.Where(t => t.Display is not null).Select(t => t.Label));
+        if (extended is not null)
+        {
+            DiagnosticLog.Info($"Extend selected '{extended.Label}' (attached displays: {displaySummary}).");
+            SelectedTarget = extended;
+            Notice = ExtendHint;
+        }
+        else
+        {
+            DiagnosticLog.Warn($"Extend could not find a second attached display (attached displays: {displaySummary}).");
+            Notice = NoExtendHint; // leave the current source alone until a second screen appears
+        }
     }
 
     /// <summary>Whether to also send this PC's sound to the screens (Chromecast, DLNA TVs and browser viewers).</summary>

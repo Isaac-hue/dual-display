@@ -11,18 +11,20 @@ $ErrorActionPreference = 'Stop'
 
 try {
     $nefconw = Join-Path $VddDir 'nefconw.exe'
-    if (-not (Test-Path -LiteralPath $nefconw)) {
-        Write-Host "nefconw.exe not found in $VddDir - nothing to remove."
-        exit 0
+    if (Test-Path -LiteralPath $nefconw) {
+        # Remove matching devices and clean the driver package from the driver store once unused.
+        Write-Host "Removing the virtual display driver (hardware id Root\MttVDD)..."
+        & $nefconw --remove-device-node --hardware-id "Root\MttVDD" --class-guid "4D36E968-E325-11CE-BFC1-08002BE10318"
+        Write-Host "nefconw --remove-device-node exit code: $LASTEXITCODE"
     }
 
-    # Verified against NefCon v1.14.0: `--remove-device-node` removes every device matching the
-    # hardware id AND cleans the driver package from the driver store once no device uses it
-    # (unlike the devcon-compatible `remove`, which deletes only the device node). The class GUID
-    # matches MttVDD.inf (Class=Display, ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}).
-    Write-Host "Removing the virtual display driver (hardware id Root\MttVDD)..."
-    & $nefconw --remove-device-node --hardware-id "Root\MttVDD" --class-guid "4D36E968-E325-11CE-BFC1-08002BE10318"
-    Write-Host "nefconw --remove-device-node exit code: $LASTEXITCODE"
+    # Also remove any leftover ROOT\DISPLAY\* Virtual Display Driver nodes.
+    $leftover = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue |
+        Where-Object { $_.InstanceId -like 'ROOT\DISPLAY\*' -and $_.FriendlyName -like '*Virtual Display*' }
+    foreach ($dev in $leftover) {
+        Write-Host "Removing leftover virtual display device: $($dev.InstanceId)"
+        & pnputil.exe /remove-device $dev.InstanceId | Out-Null
+    }
 }
 catch {
     Write-Host "Extend virtual screen removal failed (this is non-fatal): $($_.Exception.Message)"
