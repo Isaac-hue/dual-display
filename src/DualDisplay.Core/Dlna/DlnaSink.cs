@@ -37,6 +37,8 @@ public sealed class DlnaSink : IReceiverSink, IAudioReceiverSink
     /// </summary>
     internal TimeSpan IdleTimeout { get; init; } = TimeSpan.FromSeconds(15);
 
+    internal long BytesQueued => _server?.BytesQueued ?? 0;
+
     public async Task ConnectAsync(CancellationToken cancellationToken)
     {
         _transport = await AvTransportClient.CreateAsync(_http, new Uri(Receiver.DescriptionUrl!), cancellationToken).ConfigureAwait(false);

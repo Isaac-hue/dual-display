@@ -21,6 +21,7 @@ public sealed class LiveStreamServer : IAsyncDisposable
     private readonly List<Client> _clients = [];
     private readonly object _clientsLock = new();
     private long _lastActiveTick = Environment.TickCount64;
+    private long _bytesQueued;
     private Task? _acceptLoop;
 
     public LiveStreamServer(IPAddress bindAddress, int port = 0) => _listener = new TcpListener(bindAddress, port);
@@ -28,6 +29,8 @@ public sealed class LiveStreamServer : IAsyncDisposable
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
     public int ClientCount { get { lock (_clientsLock) return _clients.Count; } }
+
+    internal long BytesQueued => Interlocked.Read(ref _bytesQueued);
 
     /// <summary>How long the server has had zero active stream clients (zero while at least one TV is connected).</summary>
     internal TimeSpan IdleDuration
@@ -62,7 +65,8 @@ public sealed class LiveStreamServer : IAsyncDisposable
                     if (!isKeyFrame) continue;
                     client.Synced = true;
                 }
-                if (!client.Queue.Writer.TryWrite(chunk)) client.Synced = false; // Behind: skip to the next keyframe.
+                if (client.Queue.Writer.TryWrite(chunk)) Interlocked.Add(ref _bytesQueued, chunk.Length);
+                else client.Synced = false; // Behind: skip to the next keyframe.
             }
         }
     }
@@ -97,9 +101,13 @@ public sealed class LiveStreamServer : IAsyncDisposable
         }
 
         lock (_clientsLock) _lastActiveTick = Environment.TickCount64;
-        await stream.WriteAsync(Encoding.ASCII.GetBytes(ResponseHead), cancellationToken).ConfigureAwait(false);
-        if (method == "HEAD") return;
+        if (method == "HEAD")
+        {
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(ResponseHead), cancellationToken).ConfigureAwait(false);
+            return;
+        }
 
+        // Register before sending 200 OK so a client that receives the headers can't miss the first keyframe.
         var client = new Client();
         lock (_clientsLock)
         {
@@ -107,9 +115,11 @@ public sealed class LiveStreamServer : IAsyncDisposable
             _lastActiveTick = Environment.TickCount64;
         }
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var disconnectWatcher = WatchForDisconnectAsync(stream, linked);
+        Task? disconnectWatcher = null;
         try
         {
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(ResponseHead), linked.Token).ConfigureAwait(false);
+            disconnectWatcher = WatchForDisconnectAsync(stream, linked);
             await foreach (var chunk in client.Queue.Reader.ReadAllAsync(linked.Token).ConfigureAwait(false))
                 await stream.WriteAsync(chunk, linked.Token).ConfigureAwait(false);
         }
@@ -125,7 +135,7 @@ public sealed class LiveStreamServer : IAsyncDisposable
                 _clients.Remove(client);
                 _lastActiveTick = Environment.TickCount64;
             }
-            await disconnectWatcher.ConfigureAwait(false);
+            if (disconnectWatcher is not null) await disconnectWatcher.ConfigureAwait(false);
         }
     }
 
