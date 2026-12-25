@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using DualDisplay.Core.Diagnostics;
 using DualDisplay.Core.Pipeline;
 
 namespace DualDisplay.Core.Video;
@@ -11,10 +12,19 @@ namespace DualDisplay.Core.Video;
 /// </summary>
 public sealed class FfmpegEncoder : IVideoEncoder
 {
+    /// <summary>
+    /// Default output resolution cap (1080p). Many Android TVs and Chromecasts cap H.264 hardware decoding at
+    /// 1080p60 (Level 4.2) and show a black screen if fed a 4K60 H.264 stream (Level 5.2).
+    /// </summary>
+    public const int DefaultMaxWidth = 1920;
+    public const int DefaultMaxHeight = 1080;
+
     private readonly string _ffmpegPath;
     private readonly string _codec;
     private readonly int _frameRate;
     private readonly int _bitrateKbps;
+    private readonly int _maxWidth;
+    private readonly int _maxHeight;
     private readonly object _lock = new();
 
     private Process? _process;
@@ -31,12 +41,20 @@ public sealed class FfmpegEncoder : IVideoEncoder
     private ConcurrentQueue<TimeSpan> _frameTimes = new();
     private TimeSpan _lastTimestamp;
 
-    public FfmpegEncoder(string ffmpegPath, string codec, int frameRate = 30, int bitrateKbps = 8000)
+    public FfmpegEncoder(
+        string ffmpegPath,
+        string codec,
+        int frameRate = 30,
+        int bitrateKbps = 8000,
+        int maxWidth = DefaultMaxWidth,
+        int maxHeight = DefaultMaxHeight)
     {
         _ffmpegPath = ffmpegPath;
         _codec = codec;
         _frameRate = Math.Max(1, frameRate);
         _bitrateKbps = bitrateKbps;
+        _maxWidth = Math.Max(2, maxWidth);
+        _maxHeight = Math.Max(2, maxHeight);
     }
 
     public event Action<EncodedPacket>? PacketReady;
@@ -48,6 +66,24 @@ public sealed class FfmpegEncoder : IVideoEncoder
 
     /// <summary>Rounds odd or 1-pixel window dimensions up to the nearest even size required by 4:2:0 H.264 (NV12).</summary>
     internal static int EvenDimension(int value) => Math.Max(2, (value + 1) & ~1);
+
+    /// <summary>
+    /// Computes the even H.264 output dimensions for an input frame, preserving aspect ratio and downscaling
+    /// only when the input exceeds <paramref name="maxWidth"/> × <paramref name="maxHeight"/>.
+    /// </summary>
+    internal static (int Width, int Height, bool Scaled) OutputDimensions(
+        int width, int height, int maxWidth = DefaultMaxWidth, int maxHeight = DefaultMaxHeight)
+    {
+        if (width <= maxWidth && height <= maxHeight)
+            return (EvenDimension(width), EvenDimension(height), false);
+
+        var scale = Math.Min((double)maxWidth / width, (double)maxHeight / height);
+        var capW = Math.Max(2, maxWidth & ~1);
+        var capH = Math.Max(2, maxHeight & ~1);
+        var outW = Math.Clamp(((int)Math.Round(width * scale)) & ~1, 2, capW);
+        var outH = Math.Clamp(((int)Math.Round(height * scale)) & ~1, 2, capH);
+        return (outW, outH, true);
+    }
 
     public void Submit(CapturedFrame frame)
     {
@@ -82,13 +118,16 @@ public sealed class FfmpegEncoder : IVideoEncoder
     /// <summary>ffmpeg can't take keyframe requests over a pipe, so the stream uses a half-second keyframe interval instead.</summary>
     public void RequestKeyFrame() { }
 
-    internal static IReadOnlyList<string> BuildArguments(string codec, int width, int height, int frameRate, int bitrateKbps)
+    internal static IReadOnlyList<string> BuildArguments(
+        string codec, int width, int height, int frameRate, int bitrateKbps,
+        int maxWidth = DefaultMaxWidth, int maxHeight = DefaultMaxHeight)
     {
-        var evenWidth = EvenDimension(width);
-        var evenHeight = EvenDimension(height);
-        var vf = evenWidth == width && evenHeight == height
-            ? "format=nv12"
-            : $"pad={evenWidth}:{evenHeight}:0:0:black,format=nv12";
+        var (outWidth, outHeight, scaled) = OutputDimensions(width, height, maxWidth, maxHeight);
+        var vf = scaled
+            ? $"scale={outWidth}:{outHeight}:flags=bilinear,format=nv12"
+            : outWidth == width && outHeight == height
+                ? "format=nv12"
+                : $"pad={outWidth}:{outHeight}:0:0:black,format=nv12";
 
         var args = new List<string>
         {
@@ -125,8 +164,11 @@ public sealed class FfmpegEncoder : IVideoEncoder
 
         _inputWidth = width;
         _inputHeight = height;
-        _encodedWidth = EvenDimension(width);
-        _encodedHeight = EvenDimension(height);
+        var (outWidth, outHeight, scaled) = OutputDimensions(width, height, _maxWidth, _maxHeight);
+        _encodedWidth = outWidth;
+        _encodedHeight = outHeight;
+        if (scaled)
+            DiagnosticLog.Info($"Scaling captured video from {width}x{height} to {outWidth}x{outHeight} for TV compatibility.");
         var frameTimes = new ConcurrentQueue<TimeSpan>();
         _frameTimes = frameTimes;
 
@@ -138,13 +180,11 @@ public sealed class FfmpegEncoder : IVideoEncoder
             UseShellExecute = false,
             CreateNoWindow = true,
         };
-        foreach (var arg in BuildArguments(_codec, width, height, _frameRate, _bitrateKbps)) startInfo.ArgumentList.Add(arg);
+        foreach (var arg in BuildArguments(_codec, width, height, _frameRate, _bitrateKbps, _maxWidth, _maxHeight)) startInfo.ArgumentList.Add(arg);
 
         var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start ffmpeg.");
         ChildProcessJob.Attach(process);
         _stdin = process.StandardInput.BaseStream;
-        var outWidth = _encodedWidth;
-        var outHeight = _encodedHeight;
         _reader = Task.Run(() => ReadOutputAsync(process, frameTimes, outWidth, outHeight));
         _process = process;
     }
