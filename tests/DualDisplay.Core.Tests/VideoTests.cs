@@ -152,6 +152,51 @@ public class VideoTests
         Assert.True(packets.Zip(packets.Skip(1)).All(p => p.Second.Timestamp > p.First.Timestamp), "timestamps must stay strictly monotonic");
     }
 
+    [Fact]
+    public void EncoderArguments_ScalesDownCapturesAbove1080p_PreservingAspectRatio()
+    {
+        Assert.Equal((1920, 1080, false), FfmpegEncoder.OutputDimensions(1920, 1080));
+        Assert.Equal((1920, 1080, true), FfmpegEncoder.OutputDimensions(3840, 2160));
+        Assert.Equal((1920, 1080, true), FfmpegEncoder.OutputDimensions(2560, 1440));
+        Assert.Equal((1728, 1080, true), FfmpegEncoder.OutputDimensions(2560, 1600));
+
+        var args4k = FfmpegEncoder.BuildArguments("h264_nvenc", 3840, 2160, 60, 10000);
+        Assert.Contains("3840x2160", args4k);
+        Assert.Contains("scale=1920:1080:flags=bilinear,format=nv12", args4k);
+
+        var args1080p = FfmpegEncoder.BuildArguments("h264_nvenc", 1920, 1080, 60, 10000);
+        Assert.Contains("format=nv12", args1080p);
+        Assert.DoesNotContain(args1080p, a => a.Contains("scale=", StringComparison.Ordinal));
+    }
+
+    [RequiresFfmpegFact]
+    public void Encoder_DownscalesInputExceedingMaxResolution_AndFfprobeSeesScaledSize()
+    {
+        var packets = new List<EncodedPacket>();
+        using (var encoder = new FfmpegEncoder(FfmpegLocator.FindFfmpeg()!, "libx264", maxWidth: 320, maxHeight: 180))
+        {
+            encoder.PacketReady += p => { lock (packets) packets.Add(p); };
+            for (var i = 0; i < 15; i++) encoder.Submit(TestMedia.Frame(i, width: 640, height: 360));
+        }
+
+        Assert.Equal(15, packets.Count);
+        Assert.All(packets, p => Assert.Equal((320, 180), (p.Width, p.Height)));
+
+        var muxer = new TsMuxer();
+        var path = Path.Combine(Path.GetTempPath(), $"dualdisplay-scaled-{Guid.NewGuid():N}.ts");
+        try
+        {
+            using (var file = File.Create(path))
+                foreach (var p in packets) file.Write(muxer.Mux(p));
+
+            Assert.Equal("h264,320,180,15", TestMedia.Probe(path));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     [RequiresFfmpegFact]
     public async Task FfmpegLocator_PicksWorkingCodecWithLowLatencyFlags()
     {
