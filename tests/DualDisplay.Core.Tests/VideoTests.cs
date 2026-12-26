@@ -39,6 +39,28 @@ public class VideoTests
     }
 
     [Fact]
+    public void EncoderArguments_RespectKeyFrameIntervalSeconds()
+    {
+        var halfSec60 = FfmpegEncoder.BuildArguments("h264_nvenc", 1920, 1080, 60, 10000);
+        Assert.Equal("30", halfSec60[halfSec60.ToList().IndexOf("-g") + 1]);
+
+        var oneSec60 = FfmpegEncoder.BuildArguments("h264_nvenc", 1920, 1080, 60, 10000, keyFrameIntervalSeconds: 1.0);
+        Assert.Equal("60", oneSec60[oneSec60.ToList().IndexOf("-g") + 1]);
+
+        var oneSec30 = FfmpegEncoder.BuildArguments("h264_nvenc", 1920, 1080, 30, 6000, keyFrameIntervalSeconds: 1.0);
+        Assert.Equal("30", oneSec30[oneSec30.ToList().IndexOf("-g") + 1]);
+    }
+
+    [Fact]
+    public void Encoder_IdentifiesHostShutdownExitCodes()
+    {
+        Assert.True(FfmpegEncoder.IsHostShutdownExitCode(1073807364)); // 0x40010004 DBG_TERMINATE_PROCESS
+        Assert.True(FfmpegEncoder.IsHostShutdownExitCode(unchecked((int)0xC000013A))); // STATUS_CONTROL_C_EXIT
+        Assert.False(FfmpegEncoder.IsHostShutdownExitCode(1));
+        Assert.False(FfmpegEncoder.IsHostShutdownExitCode(-1));
+    }
+
+    [Fact]
     public void Crc32Mpeg_MatchesKnownValue()
     {
         // Standard CRC-32/MPEG-2 check value for "123456789".

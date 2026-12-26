@@ -45,6 +45,11 @@ public partial class App : Application
             stopMirroring: () => _ = _viewModel.StopAllAsync(),
             quit: () => _ = QuitAsync());
         _window.QuitRequested += () => _ = QuitAsync();
+        SessionEnding += (_, _) =>
+        {
+            _viewModel?.BeginShutdown();
+            _ = QuitAsync();
+        };
         _window.Show();
 
         try
@@ -65,6 +70,7 @@ public partial class App : Application
         if (_quitting) return; // closing the window and the tray "Quit" both land here
         _quitting = true;
 
+        _viewModel?.BeginShutdown();
         DiagnosticLog.Info("Dual Display shutting down.");
         _window?.Hide(); // disappear immediately, then clean up in the background
 
