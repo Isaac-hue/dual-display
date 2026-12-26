@@ -70,13 +70,36 @@ public sealed class CastSink : IReceiverSink, IAudioReceiverSink
     /// <summary>Optional RTCP Sender Report interval override for tests.</summary>
     internal TimeSpan? SenderReportInterval { get; init; }
 
+    /// <summary>Optional per-packet retransmit cooldown override for tests.</summary>
+    internal TimeSpan? RetransmitCooldown { get; init; }
+
+    /// <summary>Optional stalled-session watchdog timeout override for tests.</summary>
+    internal TimeSpan? StallTimeout { get; init; }
+
+    /// <summary>Optional initial RTCP feedback timeout override for tests.</summary>
+    internal TimeSpan? InitialFeedbackTimeout { get; init; }
+
+    /// <summary>Optional max unacknowledged frames override for tests.</summary>
+    internal int? MaxUnackedFrames { get; init; }
+
+    /// <summary>Optional UDP pacing rate override (bytes/sec) for tests.</summary>
+    internal int? PacingRateBytesPerSec { get; init; }
+
     /// <summary>Active native Cast Streaming UDP transport (for diagnostics and tests).</summary>
     internal CastStreamingTransport? StreamingTransport => _streaming;
 
     public async Task ConnectAsync(CancellationToken cancellationToken)
     {
         _channel = await CastChannel.ConnectAsync(Receiver.Address.ToString(), Receiver.Port, cancellationToken).ConfigureAwait(false);
-        _channel.Closed += error => _failure ??= new IOException("The Cast device ended the session.", error);
+        _channel.Closed += error =>
+        {
+            if (_failure is null)
+            {
+                var detail = error is null ? "connection closed by TV" : $"{error.GetType().Name}: {error.Message}";
+                DiagnosticLog.Warn($"Cast control channel closed for {Receiver.Name} ({detail}).");
+                _failure = new IOException("The Cast device ended the session.", error);
+            }
+        };
 
         if (PreferNativeStreaming && await TryConnectNativeStreamingAsync(cancellationToken).ConfigureAwait(false))
             return;
@@ -147,7 +170,25 @@ public sealed class CastSink : IReceiverSink, IAudioReceiverSink
                 return false;
             }
 
-            _streaming = new CastStreamingTransport(Receiver.Address, udpPort, videoConfig, audioConfig, SenderReportInterval);
+            _streaming = new CastStreamingTransport(
+                Receiver.Address,
+                udpPort,
+                videoConfig,
+                audioConfig,
+                SenderReportInterval,
+                RetransmitCooldown,
+                StallTimeout,
+                InitialFeedbackTimeout,
+                MaxUnackedFrames ?? CastStreamingTransport.DefaultMaxUnackedFrames,
+                PacingRateBytesPerSec ?? CastStreamingTransport.DefaultPacingRateBytesPerSec);
+            _streaming.Stalled += ex =>
+            {
+                if (_failure is null)
+                {
+                    DiagnosticLog.Warn($"Cast Streaming stalled on {Receiver.Name}: {ex.Message}");
+                    _failure = ex;
+                }
+            };
             _activeAppId = CastStreamingAppId;
             _transportId = transportId;
             _sessionId = launchedSessionId;
@@ -233,7 +274,38 @@ public sealed class CastSink : IReceiverSink, IAudioReceiverSink
         var closed = ns == CastChannel.ConnectionNamespace && type == "CLOSE" && source == _transportId;
         var replaced = ns == CastChannel.ReceiverNamespace && type == "RECEIVER_STATUS" &&
                        _activeAppId is not null && (string?)FindApp(message, _activeAppId)?["sessionId"] != _sessionId;
-        if (closed || replaced) _failure ??= new IOException("Casting was stopped on the TV.");
+        if (!closed && !replaced) return;
+
+        if (_failure is null)
+        {
+            if (closed)
+            {
+                DiagnosticLog.Warn($"Cast app transport closed on {Receiver.Name} (appId={_activeAppId}, transportId={_transportId}).");
+            }
+            else
+            {
+                DiagnosticLog.Warn(
+                    $"Cast session ended/replaced on {Receiver.Name} (expected={_activeAppId}/{_sessionId}, " +
+                    $"activeApps={DescribeApplications(message)}).");
+            }
+            _failure = new IOException("Casting was stopped on the TV.");
+        }
+    }
+
+    private static string DescribeApplications(JsonObject status)
+    {
+        var apps = status["status"]?["applications"]?.AsArray().OfType<JsonObject>().ToList();
+        if (apps is null || apps.Count == 0) return "none (idle)";
+        return string.Join(", ", apps.Select(app =>
+        {
+            var id = (string?)app["appId"] ?? "?";
+            var name = (string?)app["displayName"];
+            var text = (string?)app["statusText"];
+            var isIdle = (bool?)app["isIdleScreen"] == true ? ", idleScreen" : "";
+            return string.IsNullOrWhiteSpace(name)
+                ? $"{id}{isIdle}"
+                : string.IsNullOrWhiteSpace(text) ? $"{id} ({name}{isIdle})" : $"{id} ({name}: {text}{isIdle})";
+        }));
     }
 
     /// <summary>
@@ -482,10 +554,13 @@ public sealed class CastSink : IReceiverSink, IAudioReceiverSink
         if (_loadTask is not null) await _loadTask.ConfigureAwait(false);
         if (_streaming is not null)
         {
+            var checkpoint = _streaming.VideoCheckpointFrameId is { } cp ? cp.ToString() : "none";
             DiagnosticLog.Info(
                 $"Cast Streaming session ended for {Receiver.Name}: " +
                 $"videoFrames={_streaming.VideoFramesSent}, audioFrames={_streaming.AudioFramesSent}, " +
-                $"retransmits={_streaming.PacketsRetransmitted}, feedback={_streaming.FeedbackPacketsReceived}.");
+                $"retransmits={_streaming.PacketsRetransmitted}, feedback={_streaming.FeedbackPacketsReceived}, " +
+                $"checkpoint={checkpoint}, pli={_streaming.PliReceived}, " +
+                $"droppedBackpressure={_streaming.VideoFramesDroppedBackpressure}, kickstarts={_streaming.KickstartsSent}.");
             await _streaming.DisposeAsync().ConfigureAwait(false);
             _streaming = null;
         }

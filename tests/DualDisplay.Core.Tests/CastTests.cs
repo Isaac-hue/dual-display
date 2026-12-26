@@ -450,6 +450,167 @@ public class CastTests
         });
     }
 
+    [Fact]
+    public async Task Sink_NativeCast_RetransmitCooldown_SuppressesRapidDuplicateNacks()
+    {
+        await using var device = new FakeCastDevice(FakeCastBehavior.NativeStreaming);
+        var receiver = new Receiver("cast-tv", "Smart TV", ReceiverProtocol.GoogleCast, IPAddress.Loopback, device.Port);
+        await using var sink = new CastSink(receiver)
+        {
+            AdvertisedAddress = IPAddress.Loopback,
+            RetransmitCooldown = TimeSpan.FromMilliseconds(120),
+        };
+        await sink.ConnectAsync(CancellationToken.None);
+
+        var payload = new byte[4000];
+        Array.Fill(payload, (byte)0x5A);
+        await sink.SendAsync(new EncodedPacket(payload, TimeSpan.Zero, IsKeyFrame: true), CancellationToken.None);
+        await MirrorEngineTests.WaitUntil(() => device.CompletedVideoFramesCount >= 1);
+
+        // Five rapid duplicate NACKs inside the 120 ms cooldown window must produce only 1 retransmit.
+        for (var i = 0; i < 5; i++)
+            await device.SendVideoNackAsync(checkpointFrameIdLow8: 0xFF, nackFrameIdLow8: 0, packetId: 0);
+
+        await MirrorEngineTests.WaitUntil(() => sink.StreamingTransport!.FeedbackPacketsReceived >= 5);
+        Assert.Equal(1, sink.StreamingTransport!.PacketsRetransmitted);
+
+        // After the cooldown elapses, the next NACK is answered again.
+        await Task.Delay(160);
+        await device.SendVideoNackAsync(checkpointFrameIdLow8: 0xFF, nackFrameIdLow8: 0, packetId: 0);
+        await MirrorEngineTests.WaitUntil(() => sink.StreamingTransport!.PacketsRetransmitted >= 2);
+        Assert.Equal(2, sink.StreamingTransport!.PacketsRetransmitted);
+    }
+
+    [Fact]
+    public async Task Sink_NativeCast_AllPacketsLost_AdvancesPastFirstBatch_UsingCooldown()
+    {
+        await using var device = new FakeCastDevice(FakeCastBehavior.NativeStreaming);
+        var receiver = new Receiver("cast-tv", "Smart TV", ReceiverProtocol.GoogleCast, IPAddress.Loopback, device.Port);
+        await using var sink = new CastSink(receiver)
+        {
+            AdvertisedAddress = IPAddress.Loopback,
+            RetransmitCooldown = TimeSpan.FromMilliseconds(250),
+            PacingRateBytesPerSec = 0, // disable pacing so the 100-packet frame completes immediately
+        };
+        await sink.ConnectAsync(CancellationToken.None);
+
+        // 100-packet keyframe (> MaxRetransmitsPerFeedback = 64).
+        var payload = new byte[100 * 1417];
+        await sink.SendAsync(new EncodedPacket(payload, TimeSpan.Zero, IsKeyFrame: true), CancellationToken.None);
+        await MirrorEngineTests.WaitUntil(() => device.CompletedVideoFramesCount >= 1);
+
+        // First AllPacketsLost NACK resends packets 0..63; a second one inside the cooldown moves on to 64..99.
+        await device.SendVideoNackAsync(checkpointFrameIdLow8: 0xFF, nackFrameIdLow8: 0, packetId: CastRtcp.AllPacketsLost);
+        await MirrorEngineTests.WaitUntil(() => sink.StreamingTransport!.PacketsRetransmitted >= 64);
+        Assert.Equal(64, sink.StreamingTransport!.PacketsRetransmitted);
+
+        await device.SendVideoNackAsync(checkpointFrameIdLow8: 0xFF, nackFrameIdLow8: 0, packetId: CastRtcp.AllPacketsLost);
+        await MirrorEngineTests.WaitUntil(() => sink.StreamingTransport!.PacketsRetransmitted >= 100);
+        Assert.Equal(100, sink.StreamingTransport!.PacketsRetransmitted);
+    }
+
+    [Fact]
+    public async Task Sink_NativeCast_EnforcesMaxUnackedFrames_AndResumesOnNextKeyframe()
+    {
+        await using var device = new FakeCastDevice(FakeCastBehavior.NativeStreaming);
+        var receiver = new Receiver("cast-tv", "Smart TV", ReceiverProtocol.GoogleCast, IPAddress.Loopback, device.Port);
+        await using var sink = new CastSink(receiver)
+        {
+            AdvertisedAddress = IPAddress.Loopback,
+            MaxUnackedFrames = 5,
+            PacingRateBytesPerSec = 0,
+        };
+        await sink.ConnectAsync(CancellationToken.None);
+
+        byte[] frame = [0, 0, 0, 1, 0x65, 0x88];
+        for (var i = 0; i < 8; i++)
+            await sink.SendAsync(new EncodedPacket(frame, TimeSpan.FromMilliseconds(i * 16), IsKeyFrame: i == 0), CancellationToken.None);
+
+        // Only 5 unacked frames are sent; the extra 3 are dropped cleanly under backpressure.
+        Assert.Equal(5, sink.StreamingTransport!.VideoFramesSent);
+        Assert.Equal(3, sink.StreamingTransport!.VideoFramesDroppedBackpressure);
+        await MirrorEngineTests.WaitUntil(() => device.CompletedVideoFramesCount >= 5);
+
+        // Receiver catches up to frame 4 -> window reopens.
+        await device.SendVideoCheckpointAsync(checkpointFrameIdLow8: 4);
+        await MirrorEngineTests.WaitUntil(() => sink.StreamingTransport!.VideoCheckpointFrameId == 4);
+
+        // Non-keyframes are skipped until a recovery keyframe arrives.
+        await sink.SendAsync(new EncodedPacket(frame, TimeSpan.FromMilliseconds(200), IsKeyFrame: false), CancellationToken.None);
+        Assert.Equal(5, sink.StreamingTransport!.VideoFramesSent);
+
+        // Next keyframe resumes streaming cleanly.
+        await sink.SendAsync(new EncodedPacket(frame, TimeSpan.FromMilliseconds(216), IsKeyFrame: true), CancellationToken.None);
+        Assert.Equal(6, sink.StreamingTransport!.VideoFramesSent);
+    }
+
+    [Fact]
+    public async Task Sink_NativeCast_StallWatchdog_FailsSinkWhenCheckpointStopsAdvancing()
+    {
+        await using var device = new FakeCastDevice(FakeCastBehavior.NativeStreaming);
+        var receiver = new Receiver("cast-tv", "Smart TV", ReceiverProtocol.GoogleCast, IPAddress.Loopback, device.Port);
+        await using var sink = new CastSink(receiver)
+        {
+            AdvertisedAddress = IPAddress.Loopback,
+            SenderReportInterval = TimeSpan.FromMilliseconds(40),
+            StallTimeout = TimeSpan.FromMilliseconds(160),
+            MaxUnackedFrames = 5,
+            PacingRateBytesPerSec = 0,
+        };
+        await sink.ConnectAsync(CancellationToken.None);
+
+        byte[] frame = [0, 0, 0, 1, 0x65, 0x88];
+        await sink.SendAsync(new EncodedPacket(frame, TimeSpan.Zero, IsKeyFrame: true), CancellationToken.None);
+        await sink.SendAsync(new EncodedPacket(frame, TimeSpan.FromMilliseconds(16), IsKeyFrame: false), CancellationToken.None);
+        await MirrorEngineTests.WaitUntil(() => device.CompletedVideoFramesCount >= 2);
+
+        // Receiver acknowledges frame 0, then stalls (never acknowledges frame 1+).
+        await device.SendVideoCheckpointAsync(checkpointFrameIdLow8: 0);
+        await MirrorEngineTests.WaitUntil(() => sink.StreamingTransport!.VideoCheckpointFrameId == 0);
+
+        // Keep feeding frames as the live encoder does until the stall watchdog trips.
+        IOException? caught = null;
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        var idx = 2;
+        while (DateTime.UtcNow < deadline && caught is null)
+        {
+            try
+            {
+                await sink.SendAsync(new EncodedPacket(frame, TimeSpan.FromMilliseconds(idx++ * 16), IsKeyFrame: false), CancellationToken.None);
+                await Task.Delay(20);
+            }
+            catch (IOException ex)
+            {
+                caught = ex;
+            }
+        }
+
+        Assert.NotNull(caught);
+        Assert.Contains("stalled", caught!.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Sink_NativeCast_Pacer_SpreadsLargeKeyframeBurst()
+    {
+        await using var device = new FakeCastDevice(FakeCastBehavior.NativeStreaming);
+        var receiver = new Receiver("cast-tv", "Smart TV", ReceiverProtocol.GoogleCast, IPAddress.Loopback, device.Port);
+        await using var sink = new CastSink(receiver)
+        {
+            AdvertisedAddress = IPAddress.Loopback,
+            PacingRateBytesPerSec = 1_500_000, // 1.5 MB/s (~12 Mbps): ~85 KB frame takes ~45 ms after initial burst
+        };
+        await sink.ConnectAsync(CancellationToken.None);
+
+        // 60 packets (~85 KB) -> first ~18 KB bursts immediately, remaining ~67 KB paces over ~44 ms.
+        var payload = new byte[60 * 1417];
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await sink.SendAsync(new EncodedPacket(payload, TimeSpan.Zero, IsKeyFrame: true), CancellationToken.None);
+        await MirrorEngineTests.WaitUntil(() => device.CompletedVideoFramesCount >= 1);
+        sw.Stop();
+
+        Assert.True(sw.ElapsedMilliseconds >= 25, $"Expected large keyframe to be paced, but completed in {sw.ElapsedMilliseconds} ms.");
+    }
+
     /// <summary>
     /// Full HLS fallback Cast path against a fake Chromecast: TLS + Cast V2 framing, CONNECT, LAUNCH of the Default
     /// Media Receiver, CONNECT to the app, LOAD of a playlist the fake device can actually fetch, then STOP and CLOSE.
@@ -631,6 +792,17 @@ public class CastTests
                 checkpointFrameIdLow8,
                 playoutDelayMs: 400,
                 [(nackFrameIdLow8, packetId, (byte)0)]);
+            await _udp!.SendAsync(feedback, _senderUdpEndpoint!, _cts.Token);
+        }
+
+        public async Task SendVideoCheckpointAsync(byte checkpointFrameIdLow8)
+        {
+            var feedback = CastRtcp.BuildCastFeedback(
+                VideoReceiverSsrc,
+                _videoSenderSsrc,
+                checkpointFrameIdLow8,
+                playoutDelayMs: 400,
+                []);
             await _udp!.SendAsync(feedback, _senderUdpEndpoint!, _cts.Token);
         }
 
