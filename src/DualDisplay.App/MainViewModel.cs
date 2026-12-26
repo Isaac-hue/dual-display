@@ -28,7 +28,7 @@ public sealed record ShareTarget(string Label, DisplayInfo? Display, WindowTarge
     public static ShareTarget ForWindow(WindowTarget window) => new($"Window · {window.Title}", null, window);
 }
 
-public sealed record QualityOption(string Label, int BitrateKbps);
+public sealed record QualityOption(string Label, int BitrateKbps, int? MaxFrameRate = null);
 
 public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 {
@@ -39,20 +39,27 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     /// <summary>
     /// 60 fps on a hardware encoder (NVIDIA NVENC, Intel Quick Sync, AMD AMF), which handle it easily and give
     /// smoother motion and video; 30 fps on Media Foundation or software (libx264) so a weaker PC isn't overloaded.
-    /// Read when capture and encoding (re)start, by which point the codec has been detected.
+    /// A quality preset (such as Slides / 30 fps or Low bandwidth) can also cap the rate at 30 fps for extra
+    /// Wi-Fi headroom and twice the Cast Streaming jitter window.
     /// </summary>
-    private int FrameRate => _codec is "h264_nvenc" or "h264_qsv" or "h264_amf" ? HighFrameRate : BaseFrameRate;
+    private int HardwareFrameRate => _codec is "h264_nvenc" or "h264_qsv" or "h264_amf" ? HighFrameRate : BaseFrameRate;
+    private int FrameRate => _selectedQuality.MaxFrameRate is { } cap
+        ? Math.Min(HardwareFrameRate, cap)
+        : HardwareFrameRate;
     private const int PreviewWidth = 640;
     private static readonly TimeSpan DiscoveryWindow = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan AutoDiscoverGap = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan PreviewInterval = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan HealthPollInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan ReconnectFirstDelay = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ReconnectIdleFirstDelay = TimeSpan.FromMilliseconds(400);
     private static readonly TimeSpan ReconnectMaxDelay = TimeSpan.FromSeconds(15);
 
     /// <summary>A TV must be missing from this many scans in a row before it's dropped, so one missed scan doesn't make it flicker.</summary>
     private const int MissesBeforeDrop = 4;
 
     private readonly Dispatcher _dispatcher;
+    private readonly DispatcherTimer _healthTimer;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(5) };
     private readonly SsdpDiscovery _ssdp = new();
     private readonly MdnsDiscovery _mdns = new();
@@ -69,6 +76,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly MirrorEngine _engine;
     private string? _ffmpeg, _codec;
     private bool _searching, _isMirroring;
+    private volatile bool _shuttingDown;
     private string _notice = "", _encoderText = "Checking the video encoder…", _viewerUrl = "", _nearbyAppleDevices = "";
     private ImageSource? _qrCode;
     private WriteableBitmap? _preview;
@@ -85,6 +93,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public MainViewModel(Dispatcher dispatcher)
     {
         _dispatcher = dispatcher;
+        _healthTimer = new DispatcherTimer(HealthPollInterval, DispatcherPriority.Background, (_, _) => PollStreamHealth(), dispatcher);
+        _healthTimer.Stop();
+
         _engine = new MirrorEngine(CreateCapture, CreateEncoder, CreateAudioCapture, CreateAudioEncoder);
         _engine.SinkFailed += (sink, ex) => Ui(() => OnSinkFailed(sink, ex));
         _engine.FrameCaptured += OnFrameCaptured;
@@ -93,7 +104,13 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _host.ViewerJoined += viewer => Ui(() => AddViewer(viewer));
         _host.ViewerLeft += viewer => Ui(() => _ = RemoveViewerAsync(viewer));
 
-        Qualities = [new("Balanced", 10000), new("Best quality", 16000), new("Low bandwidth", 5000)];
+        Qualities =
+        [
+            new("Balanced", 10000),
+            new("Best quality", 16000),
+            new("Slides / 30 fps", 6000, MaxFrameRate: 30),
+            new("Low bandwidth", 5000, MaxFrameRate: 30),
+        ];
         _selectedQuality = Qualities.FirstOrDefault(q => string.Equals(q.Label, _settings.QualityLabel, StringComparison.OrdinalIgnoreCase))
             ?? Qualities[0];
         _audioEnabled = _settings.AudioEnabled;
@@ -174,8 +191,18 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             if (!SetField(ref _selectedQuality, value)) return;
             _settings.QualityLabel = value.Label;
             _settings.Save();
+            UpdateEncoderText();
             ApplyLiveSettingChange("quality");
         }
+    }
+
+    /// <summary>Marks app shutdown as underway so OS-terminated encoder exits don't log spurious errors.</summary>
+    public void BeginShutdown() => _shuttingDown = true;
+
+    private void UpdateEncoderText()
+    {
+        if (_ffmpeg is null) return;
+        EncoderText = _codec is null ? "No working H.264 encoder" : $"Encoder: {FriendlyCodec(_codec)} · {FrameRate} fps";
     }
 
     private const string ExtendHint = "Extend is on: the screens show a separate desktop, not a copy of this one. Drag the window you want on the TVs (for example PowerPoint's presenter view puts the slides on the TVs and keeps your notes here).";
@@ -638,25 +665,25 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     /// so it comes back on its own when it reappears, instead of the operator having to notice and reconnect.
     /// Browser viewers aren't retried here — the viewer page reconnects itself.
     /// </summary>
-    private void StartReconnect(ReceiverItem item, string reason)
+    private void StartReconnect(ReceiverItem item, string reason, TimeSpan? firstDelay = null)
     {
         if (item.Viewer is not null || _reconnects.ContainsKey(item) || _discoveryCts.IsCancellationRequested) return;
         var cts = CancellationTokenSource.CreateLinkedTokenSource(_discoveryCts.Token);
         _reconnects[item] = cts;
         item.SetReconnecting(reason);
         OnReceiversChanged();
-        _ = ReconnectLoopAsync(item, cts.Token);
+        _ = ReconnectLoopAsync(item, firstDelay ?? ReconnectFirstDelay, cts.Token);
     }
 
-    private async Task ReconnectLoopAsync(ReceiverItem item, CancellationToken cancellationToken)
+    private async Task ReconnectLoopAsync(ReceiverItem item, TimeSpan firstDelay, CancellationToken cancellationToken)
     {
-        var delay = ReconnectFirstDelay;
+        var delay = firstDelay;
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
                 await Task.Delay(delay, cancellationToken).ConfigureAwait(true);
-                delay = TimeSpan.FromSeconds(Math.Min(ReconnectMaxDelay.TotalSeconds, delay.TotalSeconds * 2));
+                delay = TimeSpan.FromSeconds(Math.Min(ReconnectMaxDelay.TotalSeconds, Math.Max(ReconnectFirstDelay.TotalSeconds, delay.TotalSeconds * 2)));
 
                 if (_ffmpeg is null || _codec is null) continue;
                 if (Receivers.Count(r => r.IsActive && r != item) >= MaxScreens) continue; // another screen took the slot; wait
@@ -720,7 +747,15 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         // A TV that dropped mid-stream gets retried automatically; a closed browser page stays as a failure.
         if (item.Viewer is null)
         {
-            StartReconnect(item, FriendlyError(item, ex));
+            if (ex is CastIdleInterruptedException)
+            {
+                Notice = $"{item.Name} switched to its screensaver or home screen — reconnecting automatically. Turn off Ambient Mode / Screensaver on that TV to stop this.";
+                StartReconnect(item, FriendlyError(item, ex), ReconnectIdleFirstDelay);
+            }
+            else
+            {
+                StartReconnect(item, FriendlyError(item, ex));
+            }
         }
         else
         {
@@ -732,6 +767,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private void OnReceiversChanged()
     {
         IsMirroring = Receivers.Any(r => r.IsMirroring);
+        if (IsMirroring && !_healthTimer.IsEnabled) _healthTimer.Start();
+        else if (!IsMirroring && _healthTimer.IsEnabled) _healthTimer.Stop();
+
         // When nothing is mirroring any more, drop back to live so the next session doesn't start frozen or black.
         if (!IsMirroring && _engine.Output != OutputMode.Live) { _engine.GoLive(); OnOutputChanged(); }
         OnPropertyChanged(nameof(HasReceivers));
@@ -745,6 +783,17 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(CanStartService));
     }
 
+    private void PollStreamHealth()
+    {
+        if (_shuttingDown) return;
+        foreach (var item in Receivers)
+        {
+            if (!item.IsMirroring || item.Sink is not IStreamHealthSource healthSource) continue;
+            var snapshot = healthSource.SampleHealth();
+            item.SetHealth(snapshot.Level, snapshot.Summary);
+        }
+    }
+
     private IScreenCapture CreateCapture() =>
         SelectedTarget?.Window is { } window && OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18362)
             ? new WindowCapture(window.Handle, FrameRate)
@@ -752,9 +801,16 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private IVideoEncoder CreateEncoder()
     {
-        var encoder = new FfmpegEncoder(_ffmpeg!, _codec!, FrameRate, SelectedQuality.BitrateKbps);
+        // HLS fallback and DLNA MPEG-TS benefit from 0.5 s keyframes; native Cast Streaming and browser viewers
+        // recover fine on 1.0 s keyframes while cutting keyframe UDP bursts in half.
+        var needsHalfSecondKeyFrames = _engine.Sinks.Any(s => s is DlnaSink or CastSink { UsingNativeStreaming: false });
+        var keyFrameIntervalSeconds = needsHalfSecondKeyFrames ? 0.5 : 1.0;
+
+        var encoder = new FfmpegEncoder(_ffmpeg!, _codec!, FrameRate, SelectedQuality.BitrateKbps,
+            keyFrameIntervalSeconds: keyFrameIntervalSeconds);
         encoder.Failed += message =>
         {
+            if (_shuttingDown) return;
             DiagnosticLog.Error($"Video encoder failed ({_codec}): {message}");
             Ui(() => Notice = $"The video encoder stopped: {message}");
         };
@@ -767,6 +823,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         // If the PC's sound can't be captured, say so instead of silently sending a silent track.
         capture.Failed += message =>
         {
+            if (_shuttingDown) return;
             DiagnosticLog.Warn($"Audio capture unavailable: {message}");
             Ui(() => Notice = $"Sound isn't being sent: {message}");
         };
@@ -778,6 +835,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         var encoder = new FfmpegAacEncoder(_ffmpeg!);
         encoder.Failed += message =>
         {
+            if (_shuttingDown) return;
             DiagnosticLog.Error($"Audio encoder failed: {message}");
             Ui(() => Notice = $"The audio encoder stopped: {message}");
         };
@@ -912,6 +970,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        _shuttingDown = true;
+        _healthTimer.Stop();
         _discoveryCts.Cancel();
         foreach (var item in _reconnects.Keys.ToList()) CancelReconnect(item);
         DisplayAwake.KeepAwake(false);

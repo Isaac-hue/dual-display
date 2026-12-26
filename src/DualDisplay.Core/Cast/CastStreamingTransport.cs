@@ -94,6 +94,9 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
     private long _pliReceived;
     private long _videoFramesDroppedBackpressure;
     private long _kickstartsSent;
+    private long _lastHealthFrames;
+    private long _lastHealthRetransmits;
+    private long _lastHealthBackpressureDrops;
 
     public CastStreamingTransport(
         IPAddress remoteAddress,
@@ -158,6 +161,48 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
         {
             lock (_video.Lock) return _video.HasCheckpoint ? _video.CheckpointFrameId : null;
         }
+    }
+
+    /// <summary>
+    /// Samples link health over the window since the previous call so the UI can flag weak Wi-Fi before a TV stalls.
+    /// </summary>
+    public StreamHealthSnapshot SampleHealth()
+    {
+        var frames = VideoFramesSent;
+        var retransmits = PacketsRetransmitted;
+        var drops = VideoFramesDroppedBackpressure;
+        var hasFeedback = FeedbackPacketsReceived > 0;
+
+        long inFlight;
+        long deltaFrames, deltaRetransmits, deltaDrops;
+        lock (_video.Lock)
+        {
+            inFlight = InFlightFramesLocked(_video);
+            deltaFrames = Math.Max(0, frames - _lastHealthFrames);
+            deltaRetransmits = Math.Max(0, retransmits - _lastHealthRetransmits);
+            deltaDrops = Math.Max(0, drops - _lastHealthBackpressureDrops);
+            _lastHealthFrames = frames;
+            _lastHealthRetransmits = retransmits;
+            _lastHealthBackpressureDrops = drops;
+        }
+
+        var level = StreamHealthLevel.Good;
+        string? summary = null;
+
+        if (deltaDrops > 0 ||
+            (hasFeedback && inFlight >= _maxUnackedFrames / 2) ||
+            (deltaFrames >= 10 && deltaRetransmits >= deltaFrames * 2))
+        {
+            level = StreamHealthLevel.Poor;
+            summary = "Weak Wi-Fi";
+        }
+        else if (deltaFrames >= 10 && deltaRetransmits * 2 >= deltaFrames)
+        {
+            level = StreamHealthLevel.Degraded;
+            summary = "Fair Wi-Fi";
+        }
+
+        return new StreamHealthSnapshot(level, summary, frames, retransmits, drops, inFlight);
     }
 
     /// <summary>

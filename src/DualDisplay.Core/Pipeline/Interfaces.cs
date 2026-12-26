@@ -69,3 +69,21 @@ public interface IAudioReceiverSink
 {
     ValueTask SendAudioAsync(EncodedAudio audio, CancellationToken cancellationToken);
 }
+
+/// <summary>Live transport health classification for a connected receiver.</summary>
+public enum StreamHealthLevel { Good, Degraded, Poor }
+
+/// <summary>Recent window of transport health metrics reported by a streaming sink.</summary>
+public readonly record struct StreamHealthSnapshot(
+    StreamHealthLevel Level,
+    string? Summary,
+    long VideoFramesSent,
+    long PacketsRetransmitted,
+    long VideoFramesDroppedBackpressure,
+    long InFlightFrames);
+
+/// <summary>Optional interface implemented by sinks that can report live link/delivery health.</summary>
+public interface IStreamHealthSource
+{
+    StreamHealthSnapshot SampleHealth();
+}

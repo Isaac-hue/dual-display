@@ -611,6 +611,74 @@ public class CastTests
         Assert.True(sw.ElapsedMilliseconds >= 25, $"Expected large keyframe to be paced, but completed in {sw.ElapsedMilliseconds} ms.");
     }
 
+    [Fact]
+    public async Task Sink_NativeCast_DistinguishesIdleScreensaverTakeover_FromOtherAppReplacement()
+    {
+        // Idle/empty applications and Backdrop/isIdleScreen classify as CastIdleInterruptedException for fast reconnect.
+        await using var device = new FakeCastDevice(FakeCastBehavior.NativeStreaming);
+        var receiver = new Receiver("cast-tv", "Smart TV", ReceiverProtocol.GoogleCast, IPAddress.Loopback, device.Port);
+        await using var sink = new CastSink(receiver) { AdvertisedAddress = IPAddress.Loopback };
+        await sink.ConnectAsync(CancellationToken.None);
+
+        await device.SendStatusAsync(appId: CastSink.BackdropAppId);
+
+        Exception? caught = null;
+        await MirrorEngineTests.WaitUntil(() =>
+        {
+            try { sink.SendAsync(new EncodedPacket(new byte[] { 0, 0, 0, 1, 0x65 }, TimeSpan.Zero, true), CancellationToken.None); return false; }
+            catch (Exception ex) { caught = ex; return true; }
+        });
+
+        Assert.IsType<CastIdleInterruptedException>(caught);
+
+        // Non-idle app replacement (e.g. YouTube) must NOT be classified as an idle screensaver takeover.
+        var youtubeStatus = new JsonObject
+        {
+            ["type"] = "RECEIVER_STATUS",
+            ["status"] = new JsonObject
+            {
+                ["applications"] = new JsonArray(new JsonObject
+                {
+                    ["appId"] = "233637DE",
+                    ["displayName"] = "YouTube",
+                    ["isIdleScreen"] = false,
+                }),
+            },
+        };
+        Assert.False(CastSink.IsIdleOrScreensaver(youtubeStatus));
+    }
+
+    [Fact]
+    public async Task Sink_NativeCast_SampleHealth_ReportsGoodThenPoorUnderBackpressure()
+    {
+        await using var device = new FakeCastDevice(FakeCastBehavior.NativeStreaming);
+        var receiver = new Receiver("cast-tv", "Smart TV", ReceiverProtocol.GoogleCast, IPAddress.Loopback, device.Port);
+        await using var sink = new CastSink(receiver)
+        {
+            AdvertisedAddress = IPAddress.Loopback,
+            MaxUnackedFrames = 5,
+            PacingRateBytesPerSec = 0,
+        };
+        await sink.ConnectAsync(CancellationToken.None);
+
+        byte[] frame = [0, 0, 0, 1, 0x65, 0x88];
+        for (var i = 0; i < 4; i++)
+            await sink.SendAsync(new EncodedPacket(frame, TimeSpan.FromMilliseconds(i * 16), IsKeyFrame: i == 0), CancellationToken.None);
+
+        var healthy = sink.SampleHealth();
+        Assert.Equal(StreamHealthLevel.Good, healthy.Level);
+        Assert.Null(healthy.Summary);
+
+        // Push past MaxUnackedFrames so backpressure drops occur -> health reports Poor ("Weak Wi-Fi").
+        for (var i = 4; i < 8; i++)
+            await sink.SendAsync(new EncodedPacket(frame, TimeSpan.FromMilliseconds(i * 16), IsKeyFrame: false), CancellationToken.None);
+
+        var poor = sink.SampleHealth();
+        Assert.Equal(StreamHealthLevel.Poor, poor.Level);
+        Assert.Equal("Weak Wi-Fi", poor.Summary);
+        Assert.True(poor.VideoFramesDroppedBackpressure > 0);
+    }
+
     /// <summary>
     /// Full HLS fallback Cast path against a fake Chromecast: TLS + Cast V2 framing, CONNECT, LAUNCH of the Default
     /// Media Receiver, CONNECT to the app, LOAD of a playlist the fake device can actually fetch, then STOP and CLOSE.

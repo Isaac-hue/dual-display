@@ -15,13 +15,16 @@ namespace DualDisplay.Core.Cast;
 /// falls back to the Default Media Receiver (<c>CC1AD845</c>) playing a live HLS stream if the device
 /// declines Cast Streaming.
 /// </summary>
-public sealed class CastSink : IReceiverSink, IAudioReceiverSink
+public sealed class CastSink : IReceiverSink, IAudioReceiverSink, IStreamHealthSource
 {
     /// <summary>Google's built-in Cast Streaming mirroring receiver (same receiver Chrome uses for Cast Desktop).</summary>
     internal const string CastStreamingAppId = "0F5096E8";
 
     /// <summary>Google's Default Media Receiver, used as an HLS fallback if Cast Streaming is declined.</summary>
     internal const string DefaultMediaReceiverAppId = "CC1AD845";
+
+    /// <summary>Google Cast's Backdrop / Ambient Mode screensaver app ID.</summary>
+    internal const string BackdropAppId = "E8C28D3C";
 
     /// <summary>Target receiver playout delay in milliseconds for native Cast Streaming (~0.4 s).</summary>
     internal const ushort DefaultTargetPlayoutDelayMs = 400;
@@ -88,16 +91,21 @@ public sealed class CastSink : IReceiverSink, IAudioReceiverSink
     /// <summary>Active native Cast Streaming UDP transport (for diagnostics and tests).</summary>
     internal CastStreamingTransport? StreamingTransport => _streaming;
 
+    public StreamHealthSnapshot SampleHealth() =>
+        _streaming is { } streaming
+            ? streaming.SampleHealth()
+            : new StreamHealthSnapshot(StreamHealthLevel.Good, null, 0, 0, 0, 0);
+
     public async Task ConnectAsync(CancellationToken cancellationToken)
     {
         _channel = await CastChannel.ConnectAsync(Receiver.Address.ToString(), Receiver.Port, cancellationToken).ConfigureAwait(false);
         _channel.Closed += error =>
         {
-            if (_failure is null)
+            var ex = new IOException("The Cast device ended the session.", error);
+            if (Interlocked.CompareExchange(ref _failure, ex, null) is null)
             {
                 var detail = error is null ? "connection closed by TV" : $"{error.GetType().Name}: {error.Message}";
                 DiagnosticLog.Warn($"Cast control channel closed for {Receiver.Name} ({detail}).");
-                _failure = new IOException("The Cast device ended the session.", error);
             }
         };
 
@@ -183,11 +191,8 @@ public sealed class CastSink : IReceiverSink, IAudioReceiverSink
                 PacingRateBytesPerSec ?? CastStreamingTransport.DefaultPacingRateBytesPerSec);
             _streaming.Stalled += ex =>
             {
-                if (_failure is null)
-                {
+                if (Interlocked.CompareExchange(ref _failure, ex, null) is null)
                     DiagnosticLog.Warn($"Cast Streaming stalled on {Receiver.Name}: {ex.Message}");
-                    _failure = ex;
-                }
             };
             _activeAppId = CastStreamingAppId;
             _transportId = transportId;
@@ -258,16 +263,18 @@ public sealed class CastSink : IReceiverSink, IAudioReceiverSink
                 ReplyTimeout, cancellationToken).ConfigureAwait(false);
             var type = (string?)reply["type"];
             if (type != "MEDIA_STATUS")
-                _failure ??= new InvalidOperationException($"The Cast device couldn't play the stream ({type}{(reply["reason"] is { } reason ? $": {reason}" : "")}).");
+                Interlocked.CompareExchange(ref _failure,
+                    new InvalidOperationException($"The Cast device couldn't play the stream ({type}{(reply["reason"] is { } reason ? $": {reason}" : "")})."),
+                    null);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         catch (Exception ex) when (ex is IOException or TimeoutException or ObjectDisposedException)
         {
-            _failure ??= ex;
+            Interlocked.CompareExchange(ref _failure, ex, null);
         }
     }
 
-    /// <summary>Notices when someone stops casting on the TV (its remote, or another phone taking over).</summary>
+    /// <summary>Notices when someone stops casting on the TV (its remote, screensaver, or another phone taking over).</summary>
     private void OnMessage(string source, string ns, JsonObject message)
     {
         var type = (string?)message["type"];
@@ -276,7 +283,12 @@ public sealed class CastSink : IReceiverSink, IAudioReceiverSink
                        _activeAppId is not null && (string?)FindApp(message, _activeAppId)?["sessionId"] != _sessionId;
         if (!closed && !replaced) return;
 
-        if (_failure is null)
+        var idleTakeover = replaced && IsIdleOrScreensaver(message);
+        Exception failure = idleTakeover
+            ? new CastIdleInterruptedException("TV switched to its screensaver or home screen.")
+            : new IOException("Casting was stopped on the TV.");
+
+        if (Interlocked.CompareExchange(ref _failure, failure, null) is null)
         {
             if (closed)
             {
@@ -286,10 +298,18 @@ public sealed class CastSink : IReceiverSink, IAudioReceiverSink
             {
                 DiagnosticLog.Warn(
                     $"Cast session ended/replaced on {Receiver.Name} (expected={_activeAppId}/{_sessionId}, " +
-                    $"activeApps={DescribeApplications(message)}).");
+                    $"idleTakeover={idleTakeover}, activeApps={DescribeApplications(message)}).");
             }
-            _failure = new IOException("Casting was stopped on the TV.");
         }
+    }
+
+    internal static bool IsIdleOrScreensaver(JsonObject status)
+    {
+        var apps = status["status"]?["applications"]?.AsArray().OfType<JsonObject>().ToList();
+        if (apps is null || apps.Count == 0) return true;
+        return apps.All(app =>
+            (bool?)app["isIdleScreen"] == true ||
+            string.Equals((string?)app["appId"], BackdropAppId, StringComparison.OrdinalIgnoreCase));
     }
 
     private static string DescribeApplications(JsonObject status)
@@ -574,3 +594,9 @@ public sealed class CastSink : IReceiverSink, IAudioReceiverSink
         _cts.Dispose();
     }
 }
+
+/// <summary>
+/// Raised when a Google Cast TV's own screensaver / Ambient Mode or home screen preempts the active Cast session,
+/// signalling that the TV is still online and can be reconnected immediately.
+/// </summary>
+public sealed class CastIdleInterruptedException(string message) : IOException(message);

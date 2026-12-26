@@ -19,12 +19,16 @@ public sealed class FfmpegEncoder : IVideoEncoder
     public const int DefaultMaxWidth = 1920;
     public const int DefaultMaxHeight = 1080;
 
+    /// <summary>Default keyframe interval in seconds (0.5 s for HLS/DLNA; native Cast/Browser can use 1.0 s).</summary>
+    public const double DefaultKeyFrameIntervalSeconds = 0.5;
+
     private readonly string _ffmpegPath;
     private readonly string _codec;
     private readonly int _frameRate;
     private readonly int _bitrateKbps;
     private readonly int _maxWidth;
     private readonly int _maxHeight;
+    private readonly double _keyFrameIntervalSeconds;
     private readonly object _lock = new();
 
     private Process? _process;
@@ -47,7 +51,8 @@ public sealed class FfmpegEncoder : IVideoEncoder
         int frameRate = 30,
         int bitrateKbps = 8000,
         int maxWidth = DefaultMaxWidth,
-        int maxHeight = DefaultMaxHeight)
+        int maxHeight = DefaultMaxHeight,
+        double keyFrameIntervalSeconds = DefaultKeyFrameIntervalSeconds)
     {
         _ffmpegPath = ffmpegPath;
         _codec = codec;
@@ -55,6 +60,7 @@ public sealed class FfmpegEncoder : IVideoEncoder
         _bitrateKbps = bitrateKbps;
         _maxWidth = Math.Max(2, maxWidth);
         _maxHeight = Math.Max(2, maxHeight);
+        _keyFrameIntervalSeconds = Math.Clamp(keyFrameIntervalSeconds, 0.25, 4.0);
     }
 
     public event Action<EncodedPacket>? PacketReady;
@@ -63,6 +69,13 @@ public sealed class FfmpegEncoder : IVideoEncoder
     public event Action<string>? Failed;
 
     public string Codec => _codec;
+
+    /// <summary>
+    /// Exit codes Windows assigns when terminating a console child process during user logoff / OS shutdown
+    /// (<c>0x40010004</c> = <c>DBG_TERMINATE_PROCESS</c>, <c>0xC000013A</c> = <c>STATUS_CONTROL_C_EXIT</c>).
+    /// </summary>
+    internal static bool IsHostShutdownExitCode(int exitCode) =>
+        exitCode is 0x40010004 or unchecked((int)0xC000013A);
 
     /// <summary>Rounds odd or 1-pixel window dimensions up to the nearest even size required by 4:2:0 H.264 (NV12).</summary>
     internal static int EvenDimension(int value) => Math.Max(2, (value + 1) & ~1);
@@ -115,12 +128,13 @@ public sealed class FfmpegEncoder : IVideoEncoder
         }
     }
 
-    /// <summary>ffmpeg can't take keyframe requests over a pipe, so the stream uses a half-second keyframe interval instead.</summary>
+    /// <summary>ffmpeg can't take keyframe requests over a pipe, so the stream uses a short keyframe interval instead.</summary>
     public void RequestKeyFrame() { }
 
     internal static IReadOnlyList<string> BuildArguments(
         string codec, int width, int height, int frameRate, int bitrateKbps,
-        int maxWidth = DefaultMaxWidth, int maxHeight = DefaultMaxHeight)
+        int maxWidth = DefaultMaxWidth, int maxHeight = DefaultMaxHeight,
+        double keyFrameIntervalSeconds = DefaultKeyFrameIntervalSeconds)
     {
         var (outWidth, outHeight, scaled) = OutputDimensions(width, height, maxWidth, maxHeight);
         var vf = scaled
@@ -128,6 +142,7 @@ public sealed class FfmpegEncoder : IVideoEncoder
             : outWidth == width && outHeight == height
                 ? "format=nv12"
                 : $"pad={outWidth}:{outHeight}:0:0:black,format=nv12";
+        var gopSize = Math.Max(1, (int)Math.Round(frameRate * Math.Clamp(keyFrameIntervalSeconds, 0.25, 4.0)));
 
         var args = new List<string>
         {
@@ -135,9 +150,9 @@ public sealed class FfmpegEncoder : IVideoEncoder
             "-f", "rawvideo", "-pix_fmt", "bgra", "-s", $"{width}x{height}", "-framerate", $"{frameRate}", "-i", "pipe:0",
             "-an", "-vf", vf,
             "-c:v", codec,
-            // A keyframe twice a second (not once) halves how far behind the live edge the TVs sit, so switching
-            // slides/scriptures and starting a stream show up about twice as fast. HLS segments split on keyframes.
-            "-g", $"{Math.Max(1, frameRate / 2)}", "-bf", "0",
+            // Half-second keyframes for HLS/DLNA keep segment lag low; native Cast Streaming / browser sinks use
+            // 1-second keyframes to halve keyframe UDP bursts while still recovering within a second.
+            "-g", $"{gopSize}", "-bf", "0",
             // A full-second rate-control buffer (rather than half) lets detailed/complex frames spend more bits,
             // which keeps text and fine screen detail sharp instead of smearing under the bitrate cap.
             "-b:v", $"{bitrateKbps}k", "-maxrate", $"{bitrateKbps}k", "-bufsize", $"{bitrateKbps}k",
@@ -180,7 +195,8 @@ public sealed class FfmpegEncoder : IVideoEncoder
             UseShellExecute = false,
             CreateNoWindow = true,
         };
-        foreach (var arg in BuildArguments(_codec, width, height, _frameRate, _bitrateKbps, _maxWidth, _maxHeight)) startInfo.ArgumentList.Add(arg);
+        foreach (var arg in BuildArguments(_codec, width, height, _frameRate, _bitrateKbps, _maxWidth, _maxHeight, _keyFrameIntervalSeconds))
+            startInfo.ArgumentList.Add(arg);
 
         var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start ffmpeg.");
         ChildProcessJob.Attach(process);
@@ -205,7 +221,16 @@ public sealed class FfmpegEncoder : IVideoEncoder
         await process.WaitForExitAsync().ConfigureAwait(false);
         var errors = await stderr.ConfigureAwait(false);
         if (process.ExitCode != 0 && !_disposed)
-            Failed?.Invoke(string.IsNullOrWhiteSpace(errors) ? $"ffmpeg exited with code {process.ExitCode}" : errors.Trim());
+        {
+            if (string.IsNullOrWhiteSpace(errors) && IsHostShutdownExitCode(process.ExitCode))
+            {
+                DiagnosticLog.Info($"Video encoder ({_codec}) terminated by OS shutdown (exit code {process.ExitCode}).");
+            }
+            else
+            {
+                Failed?.Invoke(string.IsNullOrWhiteSpace(errors) ? $"ffmpeg exited with code {process.ExitCode}" : errors.Trim());
+            }
+        }
     }
 
     private void Emit(AccessUnit unit, ConcurrentQueue<TimeSpan> frameTimes, int encodedWidth, int encodedHeight)

@@ -112,7 +112,12 @@ public sealed class FfmpegAacEncoder : IAudioEncoder
         await process.WaitForExitAsync().ConfigureAwait(false);
         var errors = await stderr.ConfigureAwait(false);
         if (process.ExitCode != 0 && !_disposed)
-            Failed?.Invoke(string.IsNullOrWhiteSpace(errors) ? $"ffmpeg (audio) exited with code {process.ExitCode}" : errors.Trim());
+        {
+            if (string.IsNullOrWhiteSpace(errors) && FfmpegEncoder.IsHostShutdownExitCode(process.ExitCode))
+                DualDisplay.Core.Diagnostics.DiagnosticLog.Info($"Audio encoder terminated by OS shutdown (exit code {process.ExitCode}).");
+            else
+                Failed?.Invoke(string.IsNullOrWhiteSpace(errors) ? $"ffmpeg (audio) exited with code {process.ExitCode}" : errors.Trim());
+        }
     }
 
     private void Emit(ReadOnlyMemory<byte> adtsFrame)

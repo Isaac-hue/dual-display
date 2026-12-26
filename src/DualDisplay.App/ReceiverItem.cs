@@ -17,6 +17,8 @@ public sealed class ReceiverItem : ObservableObject
 
     private ReceiverState _state;
     private string? _error;
+    private StreamHealthLevel _health = StreamHealthLevel.Good;
+    private string? _healthSummary;
 
     public ReceiverItem(Receiver receiver, BrowserViewer? viewer, Func<ReceiverItem, Task> toggle)
     {
@@ -53,9 +55,15 @@ public sealed class ReceiverItem : ObservableObject
         private set
         {
             if (!SetField(ref _state, value)) return;
+            if (value != ReceiverState.Mirroring)
+            {
+                _health = StreamHealthLevel.Good;
+                _healthSummary = null;
+            }
             OnPropertyChanged(nameof(IsActive));
             OnPropertyChanged(nameof(IsMirroring));
             OnPropertyChanged(nameof(StatusText));
+            OnPropertyChanged(nameof(StatusToolTip));
             OnPropertyChanged(nameof(StatusBrush));
             ToggleCommand.RaiseCanExecuteChanged();
         }
@@ -68,7 +76,7 @@ public sealed class ReceiverItem : ObservableObject
     public string StatusText => _state switch
     {
         ReceiverState.Connecting => "Connecting…",
-        ReceiverState.Mirroring => "Mirroring",
+        ReceiverState.Mirroring => _healthSummary is { Length: > 0 } ? $"Mirroring · {_healthSummary}" : "Mirroring",
         ReceiverState.Reconnecting => _error is null ? "Reconnecting…" : $"Reconnecting… ({_error})",
         ReceiverState.Failed => _error ?? "Couldn't connect",
         _ => Receiver.Protocol switch
@@ -79,10 +87,19 @@ public sealed class ReceiverItem : ObservableObject
         },
     };
 
+    public string StatusToolTip => _state switch
+    {
+        ReceiverState.Mirroring when _health == StreamHealthLevel.Poor =>
+            "High Wi-Fi packet loss detected on this TV. Try switching Quality to \"Slides / 30 fps\" or \"Low bandwidth\".",
+        ReceiverState.Mirroring when _health == StreamHealthLevel.Degraded =>
+            "Some Wi-Fi packet loss detected; automatic recovery is active.",
+        _ => StatusText,
+    };
+
     public Brush StatusBrush => _state switch
     {
         ReceiverState.Connecting => BusyBrush,
-        ReceiverState.Mirroring => LiveBrush,
+        ReceiverState.Mirroring => _health == StreamHealthLevel.Good ? LiveBrush : BusyBrush,
         ReceiverState.Reconnecting => BusyBrush,
         ReceiverState.Failed => FailedBrush,
         _ => ReadyBrush,
@@ -90,7 +107,27 @@ public sealed class ReceiverItem : ObservableObject
 
     public void SetConnecting() => State = ReceiverState.Connecting;
 
-    public void SetMirroring() { _error = null; State = ReceiverState.Mirroring; }
+    public void SetMirroring()
+    {
+        _error = null;
+        _health = StreamHealthLevel.Good;
+        _healthSummary = null;
+        State = ReceiverState.Mirroring;
+        OnPropertyChanged(nameof(StatusText));
+        OnPropertyChanged(nameof(StatusToolTip));
+        OnPropertyChanged(nameof(StatusBrush));
+    }
+
+    public void SetHealth(StreamHealthLevel level, string? summary)
+    {
+        if (_state != ReceiverState.Mirroring) return;
+        if (_health == level && string.Equals(_healthSummary, summary, StringComparison.Ordinal)) return;
+        _health = level;
+        _healthSummary = summary;
+        OnPropertyChanged(nameof(StatusText));
+        OnPropertyChanged(nameof(StatusToolTip));
+        OnPropertyChanged(nameof(StatusBrush));
+    }
 
     /// <param name="detail">Optional short reason shown after "Reconnecting…", e.g. the error that triggered it.</param>
     public void SetReconnecting(string? detail = null)
@@ -98,6 +135,7 @@ public sealed class ReceiverItem : ObservableObject
         _error = detail;
         State = ReceiverState.Reconnecting;
         OnPropertyChanged(nameof(StatusText));
+        OnPropertyChanged(nameof(StatusToolTip));
     }
 
     public void SetReady() { _error = null; State = ReceiverState.Ready; }
@@ -107,6 +145,7 @@ public sealed class ReceiverItem : ObservableObject
         _error = message;
         State = ReceiverState.Failed;
         OnPropertyChanged(nameof(StatusText));
+        OnPropertyChanged(nameof(StatusToolTip));
     }
 
     private static Brush Freeze(Color color)
