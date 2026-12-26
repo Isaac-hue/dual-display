@@ -420,19 +420,16 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
 
             // If frames are in flight and RTCP feedback has gone quiet, resend the last packet of the latest
             // frame (OpenScreen's kickstart) to prompt an immediate CAST feedback report from the TV.
-            if (inFlight > 0 && feedbackAge >= DefaultKickstartInterval)
+            // Track kickstart throttling independently so a kickstart probe never suppresses a real receiver NACK.
+            if (inFlight > 0 && feedbackAge >= DefaultKickstartInterval &&
+                (stream.LastKickstartTick == 0 || Stopwatch.GetElapsedTime(stream.LastKickstartTick, nowTick) >= DefaultKickstartInterval))
             {
                 var latestBuffered = stream.Ring[stream.LastFrameId & (RetransmitRingSize - 1)];
                 if (latestBuffered.Packets is { Length: > 0 } latestPackets &&
                     latestBuffered.FrameId == stream.LastFrameId)
                 {
-                    var lastIdx = latestPackets.Length - 1;
-                    var lastRetx = latestBuffered.LastRetransmitTicks![lastIdx];
-                    if (lastRetx == 0 || Stopwatch.GetElapsedTime(lastRetx, nowTick) >= _retransmitCooldown)
-                    {
-                        latestBuffered.LastRetransmitTicks[lastIdx] = nowTick;
-                        kickstartPacket = latestPackets[lastIdx];
-                    }
+                    stream.LastKickstartTick = nowTick;
+                    kickstartPacket = latestPackets[^1];
                 }
             }
 
@@ -809,6 +806,7 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
         public long LastFrameAttemptTick;
         public long LastFeedbackTick;
         public long LastCheckpointAdvanceTick;
+        public long LastKickstartTick;
         public uint PacketsSent;
         public uint OctetsSent;
 
