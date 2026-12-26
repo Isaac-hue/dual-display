@@ -489,12 +489,11 @@ public class CastTests
         await using var sink = new CastSink(receiver)
         {
             AdvertisedAddress = IPAddress.Loopback,
-            RetransmitCooldown = TimeSpan.FromMilliseconds(250),
-            PacingRateBytesPerSec = 0, // disable pacing so the 100-packet frame completes immediately
+            RetransmitCooldown = TimeSpan.FromMilliseconds(500),
         };
         await sink.ConnectAsync(CancellationToken.None);
 
-        // 100-packet keyframe (> MaxRetransmitsPerFeedback = 64).
+        // 100-packet keyframe (> MaxRetransmitsPerFeedback = 64); paced so loopback UDP doesn't drop burst tails.
         var payload = new byte[100 * 1417];
         await sink.SendAsync(new EncodedPacket(payload, TimeSpan.Zero, IsKeyFrame: true), CancellationToken.None);
         await MirrorEngineTests.WaitUntil(() => device.CompletedVideoFramesCount >= 1);
