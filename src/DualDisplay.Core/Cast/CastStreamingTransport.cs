@@ -37,13 +37,13 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
     /// </summary>
     internal const int DefaultMaxUnackedFrames = 100;
 
-    /// <summary>Default UDP pacing ceiling (48 Mbps = 6 MB/s): 3x Best Quality, ~50x softer than unpaced bursts.</summary>
-    internal const int DefaultPacingRateBytesPerSec = 6_000_000;
+    /// <summary>Default UDP pacing ceiling (96 Mbps = 12 MB/s): spreads large keyframes within one 60 fps frame without adding transition lag.</summary>
+    internal const int DefaultPacingRateBytesPerSec = 12_000_000;
 
-    /// <summary>Maximum immediate burst before pacing engages (~12 full-size 1440-byte packets).</summary>
-    internal const int DefaultMaxBurstBytes = 18_000;
+    /// <summary>Maximum immediate burst before pacing engages (~25 full-size packets so normal P-frames and transitions send with 0 ms pacing delay).</summary>
+    internal const int DefaultMaxBurstBytes = 36_000;
 
-    private const int MaxOversleepBurstBytes = 48_000;
+    private const int MaxOversleepBurstBytes = 64_000;
     private const int MaxRetransmitsPerFeedback = 64;
     private const int MaxPriorityQueuePackets = 1024;
     private const int MaxMediaQueuePackets = 4096;
@@ -69,8 +69,8 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly object _timelineLock = new();
     private readonly object _pacerLock = new();
-    private readonly Queue<byte[]> _priorityQueue = new();
-    private readonly Queue<byte[]> _mediaQueue = new();
+    private readonly Queue<OutboundDatagram> _priorityQueue = new();
+    private readonly Queue<OutboundDatagram> _mediaQueue = new();
     private readonly SemaphoreSlim _pacerSignal = new(0, 1);
     private readonly Task _pacerLoop;
     private readonly Task _rtcpReceiveLoop;
@@ -292,6 +292,7 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
 
         uint frameId;
         byte[][] packets;
+        long[] firstWireSentTicks;
         bool sendImmediateSr;
         var nowTick = Stopwatch.GetTimestamp();
 
@@ -324,13 +325,16 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
             frameId = stream.NextFrameId++;
             var referencedFrameId = isKeyFrame || frameId == 0 ? frameId : frameId - 1;
             var rtpTimestamp = stream.BaseRtpTimestamp + (uint)Math.Round(mediaPos.TotalSeconds * stream.Config.TimeBase);
+            if (stream.HasSentFrame && (int)(rtpTimestamp - stream.LastFrameRtpTimestamp) <= 0)
+                rtpTimestamp = stream.LastFrameRtpTimestamp + 1;
             var encrypted = stream.Crypto.Transform(frameId, payload.Span);
-            var playoutDelayExt = isKeyFrame ? stream.Config.TargetDelayMs : (ushort)0;
+            var playoutDelayExt = frameId == 0 ? stream.Config.TargetDelayMs : (ushort)0;
 
             packets = stream.Packetizer.Packetize(frameId, referencedFrameId, rtpTimestamp, isKeyFrame, encrypted, playoutDelayExt);
             if (packets.Length == 0) return ValueTask.FromResult(false);
 
-            stream.Ring[frameId & (RetransmitRingSize - 1)] = new BufferedFrame(frameId, packets, new long[packets.Length]);
+            firstWireSentTicks = new long[packets.Length];
+            stream.Ring[frameId & (RetransmitRingSize - 1)] = new BufferedFrame(frameId, packets, firstWireSentTicks, new long[packets.Length]);
             stream.LastFrameId = frameId;
             if (!stream.HasSentFrame)
             {
@@ -350,9 +354,9 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
         if (sendImmediateSr)
             EnqueueSenderReport(stream);
 
-        foreach (var datagram in packets)
+        for (var i = 0; i < packets.Length; i++)
         {
-            EnqueueDatagram(datagram, priority: false);
+            EnqueueDatagram(new OutboundDatagram(packets[i], firstWireSentTicks, i, BypassPacing: false), priority: false);
         }
 
         if (sendImmediateSr)
@@ -393,7 +397,7 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
 
         if (report is not null)
         {
-            EnqueueDatagram(report, priority: true);
+            EnqueueDatagram(new OutboundDatagram(report, null, 0, BypassPacing: true), priority: true);
             Interlocked.Increment(ref _senderReportsSent);
         }
     }
@@ -426,7 +430,9 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
             {
                 var latestBuffered = stream.Ring[stream.LastFrameId & (RetransmitRingSize - 1)];
                 if (latestBuffered.Packets is { Length: > 0 } latestPackets &&
-                    latestBuffered.FrameId == stream.LastFrameId)
+                    latestBuffered.FirstWireSentTicks is { Length: > 0 } latestWireTicks &&
+                    latestBuffered.FrameId == stream.LastFrameId &&
+                    Volatile.Read(ref latestWireTicks[^1]) != 0)
                 {
                     stream.LastKickstartTick = nowTick;
                     kickstartPacket = latestPackets[^1];
@@ -457,7 +463,7 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
 
         if (kickstartPacket is not null)
         {
-            EnqueueDatagram(kickstartPacket, priority: true);
+            EnqueueDatagram(new OutboundDatagram(kickstartPacket, null, 0, BypassPacing: false), priority: true);
             Interlocked.Increment(ref _kickstartsSent);
         }
 
@@ -521,7 +527,7 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
                 if (toResend is null) continue;
                 foreach (var datagram in toResend)
                 {
-                    EnqueueDatagram(datagram, priority: true);
+                    EnqueueDatagram(new OutboundDatagram(datagram, null, 0, BypassPacing: false), priority: true);
                     Interlocked.Increment(ref _packetsRetransmitted);
                 }
             }
@@ -586,7 +592,7 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
             }
 
             var buffered = stream.Ring[candidate & (RetransmitRingSize - 1)];
-            if (buffered.Packets is null || buffered.LastRetransmitTicks is null || buffered.FrameId != candidate)
+            if (buffered.Packets is null || buffered.FirstWireSentTicks is null || buffered.LastRetransmitTicks is null || buffered.FrameId != candidate)
                 continue;
 
             if (nack.PacketId == CastRtcp.AllPacketsLost)
@@ -617,6 +623,11 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
         seen ??= new HashSet<(uint, ushort)>();
         if (!seen.Add((frameId, packetId))) return;
 
+        // Never duplicate a packet that hasn't even left the outbound pacer queue yet; otherwise a
+        // receiver NACK during a paced keyframe floods the priority queue with unsent packets.
+        if (Volatile.Read(ref buffered.FirstWireSentTicks![packetId]) == 0)
+            return;
+
         var lastRetransmitTick = buffered.LastRetransmitTicks![packetId];
         if (lastRetransmitTick != 0 &&
             _retransmitCooldown > TimeSpan.Zero &&
@@ -629,7 +640,7 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
         result.Add(buffered.Packets![packetId]);
     }
 
-    private void EnqueueDatagram(byte[] datagram, bool priority)
+    private void EnqueueDatagram(OutboundDatagram datagram, bool priority)
     {
         if (_disposed) return;
 
@@ -673,18 +684,27 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
         {
             while (!_cts.IsCancellationRequested)
             {
-                byte[]? next = null;
+                OutboundDatagram next = default;
+                var hasNext = false;
                 lock (_pacerLock)
                 {
                     if (_priorityQueue.Count > 0)
+                    {
                         next = _priorityQueue.Dequeue();
+                        hasNext = true;
+                    }
                     else if (_mediaQueue.Count > 0)
+                    {
                         next = _mediaQueue.Dequeue();
+                        hasNext = true;
+                    }
                     else
+                    {
                         _pacerSignaled = false;
+                    }
                 }
 
-                if (next is null)
+                if (!hasNext)
                 {
                     await _pacerSignal.WaitAsync(_cts.Token).ConfigureAwait(false);
                     var nowIdle = Stopwatch.GetTimestamp();
@@ -695,7 +715,7 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
                     continue;
                 }
 
-                if (_pacingRateBytesPerSec > 0)
+                if (!next.BypassPacing && _pacingRateBytesPerSec > 0)
                 {
                     var now = Stopwatch.GetTimestamp();
                     var elapsed = Stopwatch.GetElapsedTime(lastTick, now).TotalSeconds;
@@ -704,9 +724,9 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
                     tokens = Math.Min(refillCap, tokens + elapsed * _pacingRateBytesPerSec);
                     waitedForTokens = false;
 
-                    while (tokens < next.Length && !_cts.IsCancellationRequested)
+                    while (tokens < next.Data.Length && !_cts.IsCancellationRequested)
                     {
-                        var deficitBytes = next.Length - tokens;
+                        var deficitBytes = next.Data.Length - tokens;
                         var waitMs = Math.Clamp((int)Math.Ceiling(deficitBytes * 1000.0 / _pacingRateBytesPerSec), 1, 20);
                         await Task.Delay(waitMs, _cts.Token).ConfigureAwait(false);
                         var afterWait = Stopwatch.GetTimestamp();
@@ -716,10 +736,12 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
                         waitedForTokens = true;
                     }
 
-                    tokens -= next.Length;
+                    tokens -= next.Data.Length;
                 }
 
-                await SendUdpAsync(next, _cts.Token).ConfigureAwait(false);
+                await SendUdpAsync(next.Data, _cts.Token).ConfigureAwait(false);
+                if (next.FirstWireSentTicks is { } wireTicks)
+                    Volatile.Write(ref wireTicks[next.PacketIndex], Stopwatch.GetTimestamp());
             }
         }
         catch (OperationCanceledException) { }
@@ -774,7 +796,9 @@ internal sealed class CastStreamingTransport : IAsyncDisposable
     [DllImport("winmm.dll")]
     private static extern uint timeEndPeriod(uint uPeriod);
 
-    private readonly record struct BufferedFrame(uint FrameId, byte[][]? Packets, long[]? LastRetransmitTicks);
+    private readonly record struct OutboundDatagram(byte[] Data, long[]? FirstWireSentTicks, int PacketIndex, bool BypassPacing);
+
+    private readonly record struct BufferedFrame(uint FrameId, byte[][]? Packets, long[]? FirstWireSentTicks, long[]? LastRetransmitTicks);
 
     private sealed class StreamState : IDisposable
     {

@@ -611,6 +611,37 @@ public class CastTests
     }
 
     [Fact]
+    public async Task Sink_NativeCast_DoesNotRetransmitPacketsStillQueuedInPacer()
+    {
+        await using var device = new FakeCastDevice(FakeCastBehavior.NativeStreaming);
+        var receiver = new Receiver("cast-tv", "Smart TV", ReceiverProtocol.GoogleCast, IPAddress.Loopback, device.Port);
+        await using var sink = new CastSink(receiver)
+        {
+            AdvertisedAddress = IPAddress.Loopback,
+            PacingRateBytesPerSec = 400_000, // 400 KB/s so tail packets of a 120-packet frame stay queued ~300 ms
+        };
+        await sink.ConnectAsync(CancellationToken.None);
+
+        var payload = new byte[120 * 1417];
+        await sink.SendAsync(new EncodedPacket(payload, TimeSpan.Zero, IsKeyFrame: true), CancellationToken.None);
+
+        // Wait until the first burst arrives so the fake TV knows the sender UDP endpoint, while tail packet 119 is still queued.
+        await MirrorEngineTests.WaitUntil(() => device.TotalRtpPacketsReceived >= 1);
+        Assert.Equal(0, device.CompletedVideoFramesCount);
+
+        // NACKing an unsent tail packet must NOT duplicate it onto the priority queue.
+        await device.SendVideoNackAsync(checkpointFrameIdLow8: 0xFF, nackFrameIdLow8: 0, packetId: 119);
+        await MirrorEngineTests.WaitUntil(() => sink.StreamingTransport!.FeedbackPacketsReceived >= 1);
+        Assert.Equal(0, sink.StreamingTransport!.PacketsRetransmitted);
+
+        // Once the frame finishes pacing out onto the wire, a NACK for packet 119 IS answered normally.
+        await MirrorEngineTests.WaitUntil(() => device.CompletedVideoFramesCount >= 1);
+        await device.SendVideoNackAsync(checkpointFrameIdLow8: 0xFF, nackFrameIdLow8: 0, packetId: 119);
+        await MirrorEngineTests.WaitUntil(() => sink.StreamingTransport!.PacketsRetransmitted >= 1);
+        Assert.Equal(1, sink.StreamingTransport!.PacketsRetransmitted);
+    }
+
+    [Fact]
     public async Task Sink_NativeCast_DistinguishesIdleScreensaverTakeover_FromOtherAppReplacement()
     {
         // Idle/empty applications and Backdrop/isIdleScreen classify as CastIdleInterruptedException for fast reconnect.

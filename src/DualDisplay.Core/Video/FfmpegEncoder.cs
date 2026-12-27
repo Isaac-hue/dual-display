@@ -153,9 +153,9 @@ public sealed class FfmpegEncoder : IVideoEncoder
             // Half-second keyframes for HLS/DLNA keep segment lag low; native Cast Streaming / browser sinks use
             // 1-second keyframes to halve keyframe UDP bursts while still recovering within a second.
             "-g", $"{gopSize}", "-bf", "0",
-            // A full-second rate-control buffer (rather than half) lets detailed/complex frames spend more bits,
-            // which keeps text and fine screen detail sharp instead of smearing under the bitrate cap.
-            "-b:v", $"{bitrateKbps}k", "-maxrate", $"{bitrateKbps}k", "-bufsize", $"{bitrateKbps}k",
+            // Half-second VBV buffer keeps text sharp while preventing 200+ packet (~300 KB) keyframe spikes
+            // that stall Wi-Fi pacing and cause visible blinks during slide transitions.
+            "-b:v", $"{bitrateKbps}k", "-maxrate", $"{bitrateKbps}k", "-bufsize", $"{Math.Max(1000, bitrateKbps / 2)}k",
         };
         args.AddRange(LowLatencyOptions(codec));
         // Flush every packet: otherwise ffmpeg buffers ~32 KB of output, which adds latency on static screens.
